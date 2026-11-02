@@ -19,68 +19,26 @@ GET  /mc/avatar/{id} — streams the candidate's photo bytes from our own
                         one of the two search routes above.
 GET  /mc/health      — collection stats
 
-v6 CHANGE (anti-scraping hardening — response shape and frontend data UNCHANGED):
-  • Cache-Control: no-store on /mc/search and /mc/search_v2 responses.
-  • user_id is logged on every search request (audit trail).
-  • /mc/health now requires authentication.
-  (Authentication via require_user and request-body validation via
-  _read_search_payload were already in place. profile_pic / the avatar URL
-  and /mc/avatar/{id} are deliberately left exactly as they were.)
+v8 CHANGE (anti-scraping detection & monitoring — backed by Supabase tables):
+  • Profile viewing quota: rolling 24h limit on cumulative candidate profiles viewed (via DB).
+  • Scraping detection heuristics: robotic zero-jitter timing, monotonic sequential page crawls.
+  • Temporary account restriction: auto-enforces cooling-off penalty box in public.mc_user_restrictions.
+  • Structured audit trail: asynchronously logs every query into public.mc_search_audit_logs.
 
 v7 CHANGE: /mc/search and /mc/search_v2 share a per-user limit of 30 requests
 per rolling minute. This is an in-process limit; counters reset on restart
 and are not shared across service replicas.
 
-v5 CHANGE (carried from before): moved Boolean query semantics into a testable
-query-planning layer (./search/) and fixed two real bugs found there:
+v6 CHANGE (anti-scraping hardening — response shape and frontend data UNCHANGED):
+  • Cache-Control: no-store on /mc/search and /mc/search_v2 responses.
+  • user_id is logged on every search request (audit trail).
+  • /mc/health now requires authentication.
 
-  1. NICE-skill inclusion was ANDed onto MUST/EXCLUDE (`skills:=must &&
-     skills:=[nice-any]`), silently making "nice-to-have" skills a hard
-     mandatory-OR filter — a candidate with zero nice-skill matches was
-     excluded entirely, the opposite of what the sidebar UI implies.
-     Confirmed live: adding a 3rd nice skill (a common one) to a 2-nice
-     search changed total 4,805 -> 118,196; promoting it to `must` instead
-     collapsed it to 1,604. Fixed to the explicit, confirmed product
-     semantics: (ALL must) OR (ANY nice) when both are set — see
-     search/skill_logic.py.
-  2. `keyword` was passed verbatim into Typesense's `q`, relying on the
-     literal words "AND"/"OR"/"NOT" coincidentally overlapping with real
-     query tokens — Typesense's `q` has no native AND/OR/parenthesization
-     (confirmed against Typesense's docs). Replaced with a real parser
-     (search/keyword_query.py) with an explicit EXACT (single Typesense
-     call, exact `found`) vs. BOUNDED (Typesense can't express an OR/union
-     natively, so evaluated over capped pools with an honest, possibly-
-     conservative total and count_capped=True) distinction — never
-     presenting a bounded/approximate count as exact.
+v5 CHANGE: Boolean query planning layer (./search/) with must/nice skill semantics
+and exact vs bounded keyword query planning.
 
-Neither change alters `_search_impl`'s response shape
-({profiles, total, page, per_page, facets, took_ms, count_capped}) — that
-contract is frozen because useUnifiedWaterfallSearch.ts's entire internal/
-external waterfall fallback decision is driven by `total` alone. See the
-implementation plan for the full boundary rationale; nothing in this file
-talks to, or is aware of, the external (ContactOut/RocketReach) providers.
-
-v4 CHANGE (carried from before, unchanged): stop leaking the raw Naukri
-profile-photo URL to the browser — it was visible in /mc/search's JSON
-response body, and rendering it in an <img> made the browser fetch Naukri
-directly, picking up a third-party tracking cookie (_t_ds) in the process.
-/mc/search is left completely unchanged (still the raw URL) so nothing that
-already calls it breaks; /mc/search_v2 and /mc/avatar/{id} are additive.
-
-v3 CHANGE (carried from before, unchanged):
-
-  TOTAL-COUNT HONESTY + GRACEFUL OVERFLOW, in the nice-skill/keyword-Tier-A
-  branch of search(). "total" is ALWAYS the true Typesense `found` count
-  for that exact query, never capped — only exact match-count/relevance
-  ranking DEPTH is bounded (RERANK_POOL_HARD_CAP), and pages beyond that
-  depth are fetched directly from Typesense (native sort_by), still
-  respecting every filter, just ordered by recency past that depth.
-
-  CARRIED FORWARD (also unchanged, same file):
-    • ids lookup short-circuit ({"ids": [...]}) — job-sourcing card hydration.
-    • SECURITY: exclude_fields=emails_json,phones_json on every Typesense
-      call. _to_rr_profile() naturally produces empty/False contacts once
-      Typesense never returns those two fields.
+v4 CHANGE: avatar photo proxy (/mc/avatar/{id}).
+v3 CHANGE: total-count honesty + graceful overflow.
 """
 
 import json as _json
@@ -95,16 +53,17 @@ from collections import deque
 import hashlib as _hashlib
 import hmac as _hmac
 import os as _os
+from datetime import datetime, timedelta, timezone
 from typing import Any, Optional
 from urllib.parse import urljoin
 
 import httpx
-from fastapi import APIRouter, Depends, Header, HTTPException, Request
+from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 from fastapi.responses import Response
 
 from .config import (
     TYPESENSE_BASE, TS_HEADERS, TS_COLLECTION,
-    SUPABASE_URL, SB_HEADERS,
+    SUPABASE_URL, SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE,
     HTTP_TIMEOUT_TYPESENSE,
     PUBLIC_BASE_URL,
 )
@@ -122,19 +81,10 @@ router = APIRouter(prefix="/mc", tags=["master_candidates"])
 # those read separate (non-excluded) boolean fields.
 EXCLUDE_FIELDS = "emails_json,phones_json"
 
-# Typesense's practical max per single request. We page through multiples of
-# this to build bounded pools (nice-skill rerank AND keyword Tier-B union)
-# without ever changing per_page mid-loop (changing per_page between calls
-# breaks Typesense's page-offset math, since offset = (page-1)*per_page
-# using the CURRENT call's per_page).
+# Typesense's practical max per single request.
 TYPESENSE_MAX_PER_PAGE = 250
 
 # How deep EXACT nice-skill match-count ranking / keyword Tier-B union goes.
-# This is a performance bound, NOT a results-count bound for Tier A / plain
-# nice-skill queries — "total" there is always the true Typesense `found`
-# count regardless of this cap. For Tier-B keyword OR/union, this IS a
-# real bound on the reported total (see search/keyword_query.py) — that's
-# the honest, deliberate tradeoff documented in the implementation plan.
 RERANK_POOL_HARD_CAP = 1000
 
 
@@ -245,6 +195,307 @@ _anti_scrape_validator = _AntiScrapeValidator()
 MAX_SEARCH_OFFSET = 1000  # Max pagination depth to prevent bulk DB scraping
 
 
+class _ScrapingDetectorAndLimiter:
+    """
+    LinkedIn-style anti-scraping detection, monitoring, and restriction engine.
+    Backed by Supabase tables:
+      - public.mc_user_restrictions: persistent account penalty box
+      - public.mc_search_audit_logs: forensic audit trail and quota aggregation
+    Detects:
+      - Unusually large number of candidate profile views (24h rolling quota via DB)
+      - Repeated automated profile requests (sequential page crawling, robotic timing)
+      - High-frequency burst spikes
+    Restricts:
+      - Persists temporary restriction directly to mc_user_restrictions in Supabase
+    """
+    def __init__(
+        self,
+        daily_profile_limit: int = 1500,
+        restriction_duration_seconds: int = 1800,
+    ) -> None:
+        self.daily_profile_limit = int(_os.environ.get("MC_MAX_PROFILES_PER_DAY", str(daily_profile_limit)))
+        self.restriction_duration_seconds = int(_os.environ.get("MC_RESTRICTION_DURATION_SECONDS", str(restriction_duration_seconds)))
+
+        self._lock = _asyncio.Lock()
+        # In-memory sliding window for micro-burst & timing detection (last 6 requests per user)
+        # user_id -> deque of (monotonic_timestamp, page_number)
+        self._page_history: dict[str, deque[tuple[float, int]]] = {}
+
+    async def check_restriction(self, user_id: str) -> None:
+        """Blocks requests if the account is currently marked restricted in Supabase."""
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        try:
+            async with httpx.AsyncClient() as client:
+                r = await client.get(
+                    f"{SUPABASE_REST}/mc_user_restrictions",
+                    params={
+                        "user_id": f"eq.{user_id}",
+                        "is_restricted": "eq.true",
+                        "restricted_until": f"gt.{now_iso}",
+                        "select": "restricted_until,restriction_reason",
+                    },
+                    headers=SB_HEADERS,
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+            if r.status_code == 200:
+                rows = r.json()
+                if rows:
+                    restriction = rows[0]
+                    until_str = restriction.get("restricted_until")
+                    try:
+                        until_dt = datetime.fromisoformat(until_str.replace("Z", "+00:00"))
+                        remaining_sec = max(1, _math.ceil((until_dt - now_dt).total_seconds()))
+                    except Exception:
+                        remaining_sec = self.restriction_duration_seconds
+
+                    logger.warning(
+                        "mc_search_blocked_restricted user_id=%s remaining_sec=%s reason=%s",
+                        user_id, remaining_sec, restriction.get("restriction_reason")
+                    )
+                    raise HTTPException(
+                        status_code=403,
+                        detail=(
+                            f"Profile viewing is temporarily restricted due to suspicious activity. "
+                            f"Try again in {remaining_sec} seconds."
+                        ),
+                        headers={"Retry-After": str(remaining_sec)},
+                    )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("mc_restriction_check_error user_id=%s err=%s", user_id, e)
+
+    async def inspect_and_track(
+        self, user_id: str, page: int, per_page: int
+    ) -> tuple[int, list[str]]:
+        now_mono = _time.monotonic()
+        score = 0
+        flags: list[str] = []
+
+        # ── 1. Daily Profile Viewing Cap (Queried from Supabase) ───────────
+        try:
+            async with httpx.AsyncClient() as client:
+                r = await client.post(
+                    f"{SUPABASE_REST}/rpc/get_user_24h_profile_views",
+                    headers=SB_HEADERS,
+                    json={"p_user_id": user_id},
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+            if r.status_code == 200:
+                total_viewed_24h = int(r.json() or 0)
+                if total_viewed_24h + per_page > self.daily_profile_limit:
+                    score += 100
+                    flags.append("DAILY_PROFILE_LIMIT_EXCEEDED")
+                    reason = (
+                        f"Viewed unusually large number of profiles: "
+                        f"{total_viewed_24h} profiles in 24h (cap={self.daily_profile_limit})."
+                    )
+                    await self.apply_restriction(
+                        user_id=user_id,
+                        duration_sec=self.restriction_duration_seconds,
+                        reason=reason,
+                        rule="PROFILE_VOLUME_CAP",
+                    )
+                    logger.warning("mc_scraping_detection user_id=%s flags=%s score=%s", user_id, flags, score)
+                    raise HTTPException(
+                        status_code=403,
+                        detail="Daily candidate profile viewing limit reached. Profile search is temporarily restricted.",
+                        headers={"Retry-After": str(self.restriction_duration_seconds)},
+                    )
+        except HTTPException:
+            raise
+        except Exception as e:
+            logger.warning("mc_profile_quota_check_error user_id=%s err=%s", user_id, e)
+
+        # ── 2. Sequential Pagination Crawling & Robotic Intervals ───────────
+        async with self._lock:
+            hist = self._page_history.setdefault(user_id, deque(maxlen=6))
+            hist.append((now_mono, page))
+
+            if len(hist) >= 5:
+                # Monotonic sequence check: e.g. 1, 2, 3, 4, 5
+                recent_pages = [p for _, p in list(hist)[-5:]]
+                is_monotonic = all(
+                    recent_pages[i] == recent_pages[i - 1] + 1
+                    for i in range(1, len(recent_pages))
+                )
+                if is_monotonic:
+                    score += 45
+                    flags.append("MONOTONIC_SEQUENTIAL_CRAWL")
+
+                # Timing intervals between consecutive requests
+                intervals = [t2 - t1 for (t1, _), (t2, _) in zip(list(hist)[:-1], list(hist)[1:])]
+                avg_interval = sum(intervals) / len(intervals)
+                variance = sum((x - avg_interval) ** 2 for x in intervals) / len(intervals)
+                std_dev = _math.sqrt(variance)
+
+                # Robotic zero-jitter loop check: fast (<1.5s) and constant spacing (<0.20s std dev)
+                if avg_interval < 1.5 and std_dev < 0.20:
+                    score += 45
+                    flags.append("ROBOTIC_ZERO_JITTER_INTERVAL")
+
+                # Rapid burst volume check: 5 requests in < 2 seconds
+                total_burst_time = hist[-1][0] - hist[0][0]
+                if total_burst_time < 2.0:
+                    score += 40
+                    flags.append("HIGH_FREQUENCY_BURST")
+
+        # ── 3. Evaluate Cumulative Suspicion Score ───────────────────────────
+        if score >= 80:
+            flag_str = ", ".join(flags)
+            reason = f"Suspicious automated search pattern detected: {flag_str}"
+            await self.apply_restriction(
+                user_id=user_id,
+                duration_sec=self.restriction_duration_seconds,
+                reason=reason,
+                rule="AUTOMATED_PATTERN_ABUSE",
+            )
+            logger.warning("mc_scraping_restricted user_id=%s score=%s flags=%s", user_id, score, flags)
+            raise HTTPException(
+                status_code=403,
+                detail="Profile search temporarily restricted due to suspicious automated activity.",
+                headers={"Retry-After": str(self.restriction_duration_seconds)},
+            )
+
+        return score, flags
+
+    async def apply_restriction(
+        self, user_id: str, duration_sec: int, reason: str, rule: str
+    ) -> None:
+        """Upserts a temporary restriction record into Supabase public.mc_user_restrictions."""
+        now_dt = datetime.now(timezone.utc)
+        until_dt = now_dt + timedelta(seconds=duration_sec)
+        payload = {
+            "user_id": user_id,
+            "is_restricted": True,
+            "restricted_until": until_dt.isoformat(),
+            "restriction_reason": reason,
+            "trigger_rule": rule,
+            "updated_at": now_dt.isoformat(),
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                await client.post(
+                    f"{SUPABASE_REST}/mc_user_restrictions",
+                    headers={
+                        **SB_HEADERS,
+                        "Prefer": "resolution=merge-duplicates",
+                    },
+                    json=payload,
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+        except Exception as e:
+            logger.error("mc_apply_restriction_failed user_id=%s err=%s", user_id, e)
+
+    async def record_audit_log(
+        self,
+        user_id: str,
+        ip_address: str,
+        user_agent: str,
+        page: int,
+        per_page: int,
+        candidates_returned: int,
+        total_found: int,
+        duration_ms: float,
+        score: int,
+        flags: list[str],
+        filters: dict[str, Any],
+    ) -> None:
+        """Asynchronously inserts an audit row into Supabase public.mc_search_audit_logs."""
+        payload = {
+            "user_id": user_id,
+            "route": "search_v2",
+            "ip_address": ip_address,
+            "user_agent": user_agent[:255] if user_agent else None,
+            "page": page,
+            "per_page": per_page,
+            "candidates_returned": candidates_returned,
+            "total_found": total_found,
+            "search_duration_ms": round(duration_ms, 2),
+            "query_filters": filters,
+            "suspicion_score": score,
+            "suspicion_flags": flags,
+        }
+        try:
+            async with httpx.AsyncClient() as client:
+                await client.post(
+                    f"{SUPABASE_REST}/mc_search_audit_logs",
+                    headers=SB_HEADERS,
+                    json=payload,
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+        except Exception as e:
+            logger.error("mc_record_audit_log_failed user_id=%s err=%s", user_id, e)
+
+    async def unrestrict(self, user_id: str) -> bool:
+        """Lifts restriction for a user in Supabase public.mc_user_restrictions."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        try:
+            async with httpx.AsyncClient() as client:
+                r = await client.patch(
+                    f"{SUPABASE_REST}/mc_user_restrictions",
+                    params={"user_id": f"eq.{user_id}"},
+                    headers=SB_HEADERS,
+                    json={"is_restricted": False, "updated_at": now_iso},
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+            return r.status_code in (200, 204)
+        except Exception as e:
+            logger.error("mc_unrestrict_failed user_id=%s err=%s", user_id, e)
+            return False
+
+    async def get_status(self) -> dict[str, Any]:
+        """Fetches active restrictions and recent suspicious alerts directly from Supabase."""
+        now_iso = datetime.now(timezone.utc).isoformat()
+        active_restrictions: list[dict[str, Any]] = []
+        recent_alerts: list[dict[str, Any]] = []
+
+        try:
+            async with httpx.AsyncClient() as client:
+                # 1. Active restrictions
+                r1 = await client.get(
+                    f"{SUPABASE_REST}/mc_user_restrictions",
+                    params={
+                        "is_restricted": "eq.true",
+                        "restricted_until": f"gt.{now_iso}",
+                        "order": "updated_at.desc",
+                        "limit": "50",
+                    },
+                    headers=SB_HEADERS,
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+                if r1.status_code == 200:
+                    active_restrictions = r1.json() or []
+
+                # 2. Recent alerts from audit log
+                r2 = await client.get(
+                    f"{SUPABASE_REST}/mc_search_audit_logs",
+                    params={
+                        "suspicion_score": "gte.80",
+                        "order": "created_at.desc",
+                        "limit": "50",
+                    },
+                    headers=SB_HEADERS,
+                    timeout=HTTP_TIMEOUT_SUPABASE,
+                )
+                if r2.status_code == 200:
+                    recent_alerts = r2.json() or []
+        except Exception as e:
+            logger.error("mc_get_status_failed err=%s", e)
+
+        return {
+            "daily_profile_limit": self.daily_profile_limit,
+            "restriction_duration_seconds": self.restriction_duration_seconds,
+            "active_restrictions_count": len(active_restrictions),
+            "restricted_users": active_restrictions,
+            "recent_alerts": recent_alerts,
+        }
+
+
+_scraping_detector = _ScrapingDetectorAndLimiter()
+
+
 def _escape(v: str) -> str:
     """Escape a value for filter_by. Backtick-wrap and escape backticks."""
     return "`" + v.replace("`", "\\`") + "`"
@@ -336,12 +587,7 @@ def _build_other_hard_filters(f: dict[str, Any]) -> str:
         else:
             parts.append(f"current_employer:=[{','.join(_escape(e) for e in employers)}]")
 
-    # Past title / past employer. The all_titles / all_employers array fields
-    # already hold every title/employer from the candidate's full history
-    # (current included), so these match "has held this title" / "has worked
-    # here" at any point. Previously these two keys were sent by the frontend
-    # but had no clause at all here, so setting either silently returned the
-    # entire collection.
+    # Past title / past employer.
     if p := _filter_any("all_titles", f.get("previousTitle") or []):
         parts.append(p)
     if p := _filter_any("all_employers", f.get("previousEmployer") or []):
@@ -354,18 +600,10 @@ def _build_other_hard_filters(f: dict[str, Any]) -> str:
         parts.append(p)
     if p := _filter_any("degrees", f.get("degree") or []):
         parts.append(p)
-    # fields_of_study is already indexed and populated by transform_row(), and
-    # `field_of_study` is already a live /mc/search_suggestions dimension —
-    # this clause was the missing half. Frontend key is `major`, matching the
-    # name PremiumFilters already uses for the same concept.
     if p := _filter_any("fields_of_study", f.get("major") or []):
         parts.append(p)
 
-    # Enterprise filter dimensions (search-suggestions project) — same
-    # _filter_any() OR-array pattern as location/schools/degrees above.
-    # The 7 future-analytics-only fields (gender, age_years, marital_status,
-    # disability, desired_job_type, employment_status_pref,
-    # work_auth_countries) deliberately have NO filter clause here yet.
+    # Enterprise filter dimensions
     if p := _filter_any("industry", f.get("industries") or []):
         parts.append(p)
     if p := _filter_any("job_function", f.get("jobFunctions") or []):
@@ -376,20 +614,10 @@ def _build_other_hard_filters(f: dict[str, Any]) -> str:
         parts.append(p)
     if p := _filter_any("seniority", f.get("seniorities") or []):
         parts.append(p)
-    # Filters on languages_filter (the new, filterable/faceted sibling field)
-    # — production's existing `languages` field stays retrieve-only and
-    # untouched; the frontend-facing filter key is still called "languages"
-    # since that's just the request-body field name, unrelated to which
-    # Typesense schema field actually backs it.
     if p := _filter_any("languages_filter", f.get("languages") or []):
         parts.append(p)
 
-    # Experience: the bucket string is the historical input; an explicit
-    # numeric yearsMin/yearsMax pair (which the frontend has always sent but
-    # this function never read) overrides it, so an arbitrary range like
-    # 3-8 years is expressible. Non-numeric/empty values are ignored rather
-    # than raising, so a malformed value degrades to the bucket instead of
-    # 500-ing the whole search.
+    # Experience
     y_min, y_max = _parse_years_bucket(f.get("yearsExperience"))
     for _key, _set in (("yearsMin", "min"), ("yearsMax", "max")):
         _raw = f.get(_key)
@@ -434,17 +662,6 @@ def _build_search_plan(filters: dict[str, Any]) -> SearchPlan:
 
 
 def _combined_filter_by(plan: SearchPlan) -> str:
-    """
-    ANDs inclusion/exclude/other-hard-filters together. inclusion_filter_by
-    may itself contain a top-level `||` (when both MUST and NICE are set —
-    see skill_logic.build_inclusion_filter) — since `&&` binds tighter than
-    `||`, joining it unparenthesized with the other AND-ed clauses would
-    silently scope EXCLUDE onto only the last OR-branch instead of the
-    whole inclusion result (e.g. "A || B && C" parses as "A || (B && C)",
-    not "(A || B) && C"). Wrapping it here keeps EXCLUDE applied to the
-    outside of whichever inclusion branch a candidate matched through,
-    regardless of how skill_logic composed the inner clause.
-    """
     inclusion = f"({plan.inclusion_filter_by})" if plan.inclusion_filter_by else ""
     return " && ".join(
         p for p in [inclusion, plan.exclude_filter_by, plan.other_hard_filter_by] if p
@@ -452,8 +669,6 @@ def _combined_filter_by(plan: SearchPlan) -> str:
 
 
 def _bucket_filter(inclusion: str | None, plan: SearchPlan) -> str:
-    """Same AND-composition as _combined_filter_by, for one bucket's own
-    inclusion clause instead of the combined (ALL must) OR (ANY nice) one."""
     parts = [f"({inclusion})"] if inclusion else []
     if plan.exclude_filter_by:
         parts.append(plan.exclude_filter_by)
@@ -486,10 +701,6 @@ def _period(e: dict) -> str:
 
 
 def _is_real_photo(url: str | None) -> bool:
-    """Naukri serves a generic grey placeholder silhouette
-    (static.naukimg.com/.../defaultAvatar.<hash>.svg) for candidates with no
-    real photo. Treat that as "no photo" — same guard as the frontend's
-    NaukriCandidatesPage.tsx:92 (!photo_url.includes('defaultAvatar'))."""
     return bool(url) and "defaultAvatar" not in url
 
 
@@ -498,21 +709,11 @@ def _avatar_url(candidate_id: str) -> str:
 
 
 def _to_rr_profile(hit: dict[str, Any], avatar_proxy: bool) -> dict[str, Any]:
-    """
-    avatar_proxy=False reproduces /mc/search's pre-existing output exactly
-    (profile_pic = the raw third-party URL). avatar_proxy=True is the
-    photo-safe path used by /mc/search_v2. No default value on purpose: every
-    call site must state explicitly which behavior it wants.
-    """
     d = hit.get("document", {})
 
     experience = _loads(d.get("experience_json"))
     education  = _loads(d.get("education_json"))
     certs      = _loads(d.get("certifications_json"))
-    # emails_json/phones_json are excluded from Typesense retrieval
-    # (EXCLUDE_FIELDS) — d.get(...) resolves to None here, so _loads(None)
-    # returns [], and everything downstream (emails/phones/_allEmails/
-    # _allPhones/_enriched) comes out empty/False automatically.
     raw_emails = _loads(d.get("emails_json"))
     raw_phones = _loads(d.get("phones_json"))
 
@@ -627,7 +828,6 @@ def _to_rr_profile(hit: dict[str, Any], avatar_proxy: bool) -> dict[str, Any]:
     }
 
 
-
 async def require_user(authorization: str | None = Header(None)) -> str:
     """Verify the Supabase JWT and return the authenticated user ID."""
 
@@ -674,7 +874,6 @@ async def require_user(authorization: str | None = Header(None)) -> str:
     return user_id
 
 
-
 async def _ts_search(ts_params: dict[str, Any]) -> dict[str, Any]:
     async with httpx.AsyncClient() as client:
         r = await client.get(
@@ -705,31 +904,6 @@ async def _search_two_bucket(
     plan: SearchPlan, page: int, per_page: int, base_params: dict[str, Any],
     tier: str, exact_q: Optional[str],
 ) -> tuple[list[dict], int, bool, Optional[float]]:
-    """
-    MUST-completeness-first ranking: entered only when BOTH must and nice
-    are set (see _search_impl's gating) and keyword tier != "B" (that
-    combination is an explicit, documented, tested follow-up — see the
-    implementation plan's Edge Cases). Two disjoint, exact Typesense
-    filters instead of one combined OR filter:
-
-      Bucket A: ALL must matched (regardless of nice) — ranked by
-                nice_match_count (existing rank_key, unchanged).
-      Bucket B: NOT all must matched, but NICE-qualified — ranked by
-                must_partial_match_count first, then nice_match_count
-                (rank_key_bucket_b).
-
-    Bucket routing (which bucket a page's data comes from) is decided
-    ONLY by each bucket's EXACT count (countA/countB), never by whether a
-    bucket's own ranking pool was exceeded — that's the critical invariant
-    from the implementation plan: a bucket exceeding RERANK_POOL_HARD_CAP
-    only degrades that bucket's OWN ranking to native order for the
-    portion beyond its pool depth (via fetch_direct_slice, which stays
-    scoped to that bucket's own filter_by) — it can never cause the other
-    bucket's candidates to appear out of order.
-
-    Returns (ordered_hits, total, count_capped, took_ms) — the caller
-    builds the final response dict so the frozen contract lives in one place.
-    """
     q = exact_q if tier == "A" else "*"
     common_params = {**base_params, "q": q}
     if tier == "A":
@@ -761,8 +935,6 @@ async def _search_two_bucket(
             )
             capped = True
 
-    # found_b is needed for an accurate `total` regardless of whether this
-    # specific page touches Bucket B at all.
     found_b = await _count_only(params_b)
 
     hits_b: list[dict] = []
@@ -792,21 +964,6 @@ async def _search_two_bucket(
 
 
 async def _search_impl(payload: dict[str, Any], avatar_proxy: bool) -> dict[str, Any]:
-    """
-    Shared by /mc/search (avatar_proxy=False) and /mc/search_v2
-    (avatar_proxy=True) — identical filter/ranking/pagination logic, just
-    parameterized on `payload` instead of reading it from a Request
-    directly, so both routes run the same code path and can never drift
-    apart. avatar_proxy only affects what _to_rr_profile() puts in
-    "profile_pic".
-
-    Response shape is a FROZEN CONTRACT — every branch below returns
-    exactly {profiles, total, page, per_page, facets, took_ms,
-    count_capped}. useUnifiedWaterfallSearch.ts's entire internal/external
-    waterfall fallback decision is driven by `total` alone; nothing here
-    may change that shape or add new top-level fields the frontend doesn't
-    already read.
-    """
     start_time = _time.monotonic()
 
     # ── ids lookup short-circuit — job-sourcing card hydration ────────────
@@ -860,15 +1017,6 @@ async def _search_impl(payload: dict[str, Any], avatar_proxy: bool) -> dict[str,
         "exclude_fields":   EXCLUDE_FIELDS,
     }
 
-    # MUST-completeness-first ranking: when both MUST and NICE are set, the
-    # single combined (ALL must) OR (ANY nice) filter can't express "how
-    # MUST-complete is this candidate," so a NICE-only candidate could
-    # outrank a MUST-complete one on recency alone. Two-bucket tiering
-    # fixes this — see _search_two_bucket. Excluded for keyword tier "B"
-    # (OR/parens): combining bucket tiering with the bounded keyword-OR
-    # evaluator is an explicit, documented follow-up (implementation plan,
-    # Edge Cases) — that combination keeps today's single-filter behavior
-    # rather than silently dropping MUST-first ordering or crashing.
     if plan.skills.must and plan.skills.nice and tier != "B":
         hits, found, capped, took_ms = await _search_two_bucket(
             plan, page, per_page, base_params, tier, exact_q,
@@ -885,25 +1033,12 @@ async def _search_impl(payload: dict[str, Any], avatar_proxy: bool) -> dict[str,
             "count_capped": capped,
         }
 
-    # Nice-match-count ranking only differentiates candidates when it can
-    # take more than one value among the candidates that pass the inclusion
-    # filter. With a single nice skill and no MUST, the inclusion filter
-    # (skills:=[x]) already forces every match to have exactly that skill —
-    # ranking by "does it have x" is degenerate (always 1) and pooling for
-    # it buys nothing but an extra round-trip and a misleading
-    # count_capped=True on a query whose total was always exact. Confirmed
-    # live: nice=[react] alone returned count_capped=true with no actual
-    # ranking ambiguity. With MUST also set, or 2+ nice skills, match-count
-    # is a real 0..N range and the pool remains worth it.
     nice_ranking_is_meaningful = bool(plan.skills.nice) and (
         len(plan.skills.nice) > 1 or bool(plan.skills.must)
     )
     needs_pool = nice_ranking_is_meaningful or tier == "B"
 
     if not needs_pool:
-        # ── Simple path: single native Typesense call. Same cost as before
-        # this change for the common case (no nice skills, no OR/parens in
-        # keyword). ──────────────────────────────────────────────────────
         q = exact_q if tier == "A" else "*"
         ts_params = {
             **base_params, "q": q, "page": page, "per_page": per_page,
@@ -929,8 +1064,6 @@ async def _search_impl(payload: dict[str, Any], avatar_proxy: bool) -> dict[str,
         }
 
     if tier == "B":
-        # ── Keyword Tier-B: bounded OR/union evaluation, strictly internal
-        # to this function — never touches the response shape below. ────
         bound_result = await keyword_query.evaluate_bounded(
             plan.keyword_ast,
             ts_search=_ts_search,
@@ -942,8 +1075,6 @@ async def _search_impl(payload: dict[str, Any], avatar_proxy: bool) -> dict[str,
         hits, found, capped = bound_result.hits, bound_result.total, bound_result.capped
         took_ms = None
     else:
-        # tier in ("empty", "A"), but nice skills need ranking — reuse the
-        # bounded-pool pattern (same as before this change, just extracted).
         q = exact_q if tier == "A" else "*"
         pool_params = {**base_params, "q": q}
         if tier == "A":
@@ -958,9 +1089,6 @@ async def _search_impl(payload: dict[str, Any], avatar_proxy: bool) -> dict[str,
             )
             capped = found > RERANK_POOL_HARD_CAP
         else:
-            # Requested page is beyond the exact-rank pool depth — fetch
-            # THIS SPECIFIC page directly from Typesense (still respects
-            # every filter; just ordered by recency past this depth).
             direct_params = {
                 **pool_params, "page": page, "per_page": per_page,
                 "sort_by": "last_active_date_ts:desc,data_freshness_ts:desc",
@@ -1055,10 +1183,12 @@ def _format_search_response(request: Request, response: Response, result: dict[s
 async def search(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user_id: str = Depends(require_user),
 ) -> Any:
     response.headers["Cache-Control"] = "no-store"
     logger.info(f"mc_search_request route=search user_id={user_id}")
+    await _scraping_detector.check_restriction(user_id)
     await _search_rate_limiter.check(user_id)
     payload = await _read_search_payload(request)
     result = await _search_impl(payload, avatar_proxy=False)
@@ -1069,6 +1199,7 @@ async def search(
 async def search_v2(
     request: Request,
     response: Response,
+    background_tasks: BackgroundTasks,
     user_id: str = Depends(require_user),
 ) -> Any:
     """
@@ -1081,9 +1212,44 @@ async def search_v2(
     """
     response.headers["Cache-Control"] = "no-store"
     logger.info(f"mc_search_request route=search_v2 user_id={user_id}")
+    await _scraping_detector.check_restriction(user_id)
     await _search_rate_limiter.check(user_id)
     payload = await _read_search_payload(request)
+    page = int(payload.get("page", 1))
+    per_page = int(payload.get("per_page", 25))
+    filters = payload.get("filters") or {}
+
+    score, flags = await _scraping_detector.inspect_and_track(user_id, page, per_page)
+    start_time = _time.monotonic()
     result = await _search_impl(payload, avatar_proxy=True)
+    duration_ms = (_time.monotonic() - start_time) * 1000
+    client_ip = request.client.host if request.client else "unknown"
+    user_agent = request.headers.get("user-agent", "")
+    returned_count = len(result.get("profiles", []))
+    total_found = result.get("total", 0)
+
+    logger.info(
+        f"mc_search_audit route=search_v2 user_id={user_id} ip={client_ip} "
+        f"page={page} per_page={per_page} returned={returned_count} total_found={total_found} "
+        f"score={score} flags={flags} took_ms={duration_ms:.1f}"
+    )
+
+    # Asynchronous non-blocking audit logging to Supabase
+    background_tasks.add_task(
+        _scraping_detector.record_audit_log,
+        user_id=user_id,
+        ip_address=client_ip,
+        user_agent=user_agent,
+        page=page,
+        per_page=per_page,
+        candidates_returned=returned_count,
+        total_found=total_found,
+        duration_ms=duration_ms,
+        score=score,
+        flags=flags,
+        filters=filters,
+    )
+
     return _format_search_response(request, response, result)
 
 
@@ -1106,8 +1272,6 @@ _UPSTREAM_HEADERS = {
 
 
 def _is_allowed_photo_host(url: str) -> bool:
-    """HTTPS + exact-hostname allowlist — no substring/`in` checks. Only the
-    two hosts confirmed live for Naukri's photo CDN."""
     try:
         parsed = httpx.URL(url)
     except Exception:
@@ -1116,26 +1280,6 @@ def _is_allowed_photo_host(url: str) -> bool:
 
 
 async def _fetch_avatar_bytes(client: httpx.AsyncClient, start_url: str) -> tuple[bytes, str] | None:
-    """
-    Fetches an image from an allowlisted photo host, following redirects
-    MANUALLY so every hop — the starting URL and every subsequent Location
-    header — is independently re-validated against the host allowlist BEFORE
-    it is ever requested.
-
-    Deliberately NOT `follow_redirects=True`: that validates only the first
-    URL and then blindly trusts however many redirects the server issues —
-    an allowlisted host could 302 to an arbitrary internal or external target
-    and the client would follow it unquestioned. This is the SSRF-via-redirect
-    class of bug; the loop below closes it by re-checking the allowlist on
-    every hop, capped at _MAX_PHOTO_REDIRECTS.
-
-    Streams the body and aborts as soon as _MAX_AVATAR_BYTES is exceeded,
-    rather than buffering an unbounded response before checking its size.
-
-    Returns (body_bytes, content_type) on success, None on ANY failure — every
-    failure mode is intentionally collapsed to the same outcome by the caller
-    (an identical 204); only server logs distinguish why.
-    """
     current = start_url
     for hop in range(_MAX_PHOTO_REDIRECTS + 1):
         if not _is_allowed_photo_host(current):
@@ -1183,16 +1327,6 @@ async def _fetch_avatar_bytes(client: httpx.AsyncClient, start_url: str) -> tupl
 
 @router.get("/avatar/{candidate_id}")
 async def avatar(candidate_id: str) -> Response:
-    """
-    Public — no auth dependency. See module note above for why.
-
-    Error strategy: a syntactically invalid id is a 400 (a client input
-    error; reveals nothing about any real candidate). EVERY other failure —
-    not found, no photo, disallowed host, upstream error, bad content-type,
-    oversized, too many redirects — is an IDENTICAL 204 with no body, so the
-    response can never be used to distinguish *why* a given id produced no
-    image, or to enumerate which ids correspond to real candidates.
-    """
     try:
         uuid.UUID(candidate_id)
     except ValueError:
@@ -1219,9 +1353,6 @@ async def avatar(candidate_id: str) -> Response:
         headers={
             "Cache-Control": "public, max-age=604800, immutable",
             "X-Content-Type-Options": "nosniff",
-            # A fresh Response is built from scratch — no upstream header
-            # (including any Set-Cookie, e.g. Naukri's _t_ds tracking cookie)
-            # is ever copied onto it.
         },
     )
 

@@ -28,6 +28,7 @@ from .typesense_client import sync_synonyms, ensure_fields, ensure_suggestions_c
 from .ingest import WEBHOOK_QUEUE
 from .suggestions_aggregator import rebuild_suggestions
 from .shared_writes import require_shared_writes
+from .search_api import _scraping_detector
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/mc", tags=["master_candidates_admin"])
@@ -201,3 +202,25 @@ async def webhook_master_changed(request: Request) -> dict[str, Any]:
     async with httpx.AsyncClient() as client:
         ok, errors = await index_ids(client, ids[:500])
     return {"ok": True, "indexed": ok, "errors_count": len(errors)}
+
+
+# ── Admin: Security & Scraping Monitoring ──────────────────────────────────
+@router.get("/admin/security/status")
+async def admin_security_status(token: str = Depends(require_admin)) -> dict[str, Any]:
+    """Inspect active account restrictions, recent scraping alerts, and quota config."""
+    return await _scraping_detector.get_status()
+
+
+@router.post("/admin/security/unrestrict")
+async def admin_security_unrestrict(
+    request: Request,
+    token: str = Depends(require_admin),
+) -> dict[str, Any]:
+    """Manually lift a temporary restriction on an account."""
+    payload = await request.json()
+    user_id = str(payload.get("user_id", "")).strip()
+    if not user_id:
+        raise HTTPException(status_code=400, detail="user_id is required")
+    unblocked = await _scraping_detector.unrestrict(user_id)
+    logger.info(f"[mc-admin] unrestrict user_id={user_id} unblocked={unblocked}")
+    return {"ok": True, "user_id": user_id, "unblocked": unblocked}
