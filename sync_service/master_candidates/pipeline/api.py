@@ -197,10 +197,15 @@ async def profiles(request: Request, _: str = Depends(viewer)) -> dict:
     return {"rows": rows, "next": {"v": rows[-1]["sort_value"], "id": rows[-1]["id"]} if more else None, "search_verified": verified}
 
 
+def exact_up_to(f: dict) -> int:
+    """A dated list is bounded by the day, so it can be counted further than one over everybody."""
+    return 50000 if f.get("from") else 10000
+
+
 @router.post("/count")
 async def count(request: Request, _: str = Depends(viewer)) -> dict:
     f = clean_filters((await body_of(request)).get("filters") or {})
-    return await cached(f"count:{sorted(f.items(), key=lambda x: x[0])}", 15, lambda: call("pipeline_count", {"f": f}))
+    return await cached(f"count:{sorted(f.items(), key=lambda x: x[0])}", 15, lambda: call("pipeline_count", {"f": f, "p_cap": exact_up_to(f)}))
 
 
 @router.post("/trace")
@@ -304,7 +309,7 @@ async def job_preview(request: Request, _: str = Depends(viewer)) -> dict:
     if "ids" in target:
         total, exact, sample = len(target["ids"]), True, target["ids"][:200]
     else:
-        c = await call("pipeline_count", {"f": target["filters"]})
+        c = await call("pipeline_count", {"f": target["filters"], "p_cap": exact_up_to(target["filters"])})
         total, exact = c["count"], c["exact"]
         sample = [r["id"] for r in await call("pipeline_list", {"f": target["filters"], "p_ids_only": True, "p_limit": 200})]
     excluded: list[dict] = []

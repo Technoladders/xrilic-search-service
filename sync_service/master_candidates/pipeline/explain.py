@@ -20,7 +20,7 @@ COMPLETENESS = {
 }
 FAILURES = {   # category -> (what happened, what to do)
     "timeout": ("The database took too long to answer.", "It is tried again automatically. If it repeats, check the database load."),
-    "duplicate_key": ("Another record already uses the same identifier.", "Compare the possible duplicates in Merge review."),
+    "duplicate_key": ("Another record already uses the same identifier.", "Report the reference to the development team: two profiles may be the same person."),
     "concurrent_update": ("The profile was being changed by something else at that moment.", "It is tried again automatically."),
     "missing_identifier": ("The profile has no portal identifier, so it cannot be matched to a person.", "Capture the profile again from the portal."),
     "bad_source_data": ("A stored field has an unexpected form.", "Report the reference to the development team."),
@@ -32,6 +32,14 @@ FAILURES = {   # category -> (what happened, what to do)
 }
 STAGES = {"capture": "Saving the capture", "full_profile": "Collecting the full profile", "master": "Updating the master profile",
           "index": "Updating the search index"}
+
+
+MATCHED = {
+    "new": "a new master profile was created",
+    "email_phone": "matched by email and phone",
+    "linkedin_url": "matched by LinkedIn address",
+    "portal_a_encrypted_username": "matched by portal identifier",
+}
 
 
 def failure(stage: str, category: str | None, *, attempts: int | None, next_retry_at: str | None, status: str | None = None) -> dict:
@@ -202,7 +210,7 @@ def timeline(trace: dict, doc: dict | None) -> list[dict]:
         add(p.get("last_search_at"), "capture", "Last seen in a search result")
         add(p.get("last_full_at"), "capture", "Last full profile collection")
     for link in trace.get("links") or []:
-        add(link["ingested_at"], "master", "Linked to a master profile", f"source {link['source']}, matched by {link['match_method']}")
+        add(link["ingested_at"], "master", "Linked to a master profile", MATCHED.get(link["match_method"], "matched with a profile we already had"))
         if link["last_synced_at"] != link["ingested_at"]:
             add(link["last_synced_at"], "master", "Last master synchronization", link.get("last_outcome"))
     add((doc or {}).get("indexed_at"), "index", "Search document written")
