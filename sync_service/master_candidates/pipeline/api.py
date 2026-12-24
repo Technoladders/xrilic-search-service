@@ -30,7 +30,7 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/mc/admin/pipeline", tags=["candidate_pipeline"])
 
 FILTER_KEYS = {"from", "to", "activity", "completeness", "master", "index", "failed", "retry", "needs_source", "login_needed",
-               "enrich_failed", "method", "source", "job", "job_outcome", "operator", "q", "processing", "last_job"}
+               "enrich_failed", "method", "source", "job", "job_outcome", "operator", "q", "processing", "last_job", "checked"}
 UUID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
 ACTIONS = ("sync", "index", "verify", "find_unsynced", "inventory", "reindex", "switch_index")
 
