@@ -361,7 +361,7 @@ class CandidateIndexer:
                 content=json.dumps(doc),
             )
             if r.status_code not in (200, 201):
-                logger.error(f"Upsert failed for {doc['id']}: {r.text}")
+                logger.error(f"Upsert failed for {doc['id']}: {r.status_code}")
 
     async def delete_document(self, doc_id: str):
         async with httpx.AsyncClient(timeout=10) as c:
@@ -370,7 +370,7 @@ class CandidateIndexer:
                 headers=self.headers,
             )
             if r.status_code not in (200, 404):
-                logger.error(f"Delete failed for {doc_id}: {r.text}")
+                logger.error(f"Delete failed for {doc_id}: {r.status_code}")
 
     async def bulk_upsert(self, docs: List[Dict[str, Any]]) -> bool:
         """
@@ -438,8 +438,9 @@ class CandidateIndexer:
                         f"{len(errors)} errors out of {len(docs)}"
                     )
 
+                    # Never the whole result: it echoes the document.
                     for e in errors[:5]:
-                        logger.warning(f"  → {e}")
+                        logger.warning(f"  → {e.get('code')}: {str(e.get('error'))[:160]}")
 
                 else:
                     logger.info(

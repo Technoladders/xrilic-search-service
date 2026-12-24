@@ -461,7 +461,7 @@ async def _fetch_by_ids(client: httpx.AsyncClient, ids: list[str]) -> list[dict]
         f"{SUPABASE_REST}/rpc/get_naukri_rows_by_ids",
         headers=SB_HEADERS, json={"p_ids": ids}, timeout=HTTP_TIMEOUT_SUPABASE)
     if r.status_code >= 400:      # RPC optional; fall back to poll catching it
-        logger.warning(f"[mc-ingest] fetch_by_ids failed: {r.text[:200]}")
+        logger.warning(f"[mc-ingest] fetch_by_ids failed: {r.status_code}")
         return []
     return [x["source_row"] for x in r.json()]
 
@@ -539,7 +539,7 @@ async def run_ingest_loop() -> None:
                     note=f"processed={run.rows_processed} ok={run.rows_ingested} err={run.errors_count}")
 
             except Exception as e:
-                logger.exception(f"[mc-ingest] loop error: {e}")
+                logger.exception(f"[mc-ingest] loop error: {type(e).__name__}")
                 if run is not None:
                     # Cycle crashed partway through a batch (e.g. read_control/
                     # advance_cursor/_fetch_batch raised, none of which are
