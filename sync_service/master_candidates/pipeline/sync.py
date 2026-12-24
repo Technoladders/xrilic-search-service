@@ -35,6 +35,14 @@ def loop_age_sec() -> float | None:
     return None if _last_tick is None else time.monotonic() - _last_tick
 
 
+async def mark(client: httpx.AsyncClient, worker: str, stage: str, ids: list[str], *, kind: str = "person", job: str | None = None) -> None:
+    """Record who is being worked on. Only for display, so a failure never stops the work."""
+    try:
+        await rpc(client, "pipeline_work", {"p_worker": worker, "p_stage": stage, "p_kind": kind, "p_ids": ids, "p_job": job})
+    except Exception as e:
+        logger.info(f"[{worker}] current work not recorded: {safe_error(e)}")
+
+
 async def sync_rows(client: httpx.AsyncClient, claims: list[dict], *, mode: str, concurrency: int = 1,
                     dry_run: bool = False) -> list[dict]:
     """claims: [{"id", "queued_at"?}]. Returns [{"id", "outcome", "error"?, "master_id"?}].
@@ -79,11 +87,13 @@ async def run_sync_loop() -> None:
                 if claim["state"] == "running" and not rows and time.monotonic() >= next_retry:
                     next_retry = time.monotonic() + RETRY_EVERY_SEC
                     rows = [{"id": i} for i in await failures.due(client, "master", 50)]
+                    await mark(client, "sync", "master", [r["id"] for r in rows])
                 if rows:
                     # Live work slows down under pressure but never pauses itself:
                     # nobody would notice, and the queue simply waits.
                     throttle.database_pressure(await read_db_pressure(client))
                     if throttle.under_pressure:
+                        await mark(client, "sync", "master", [])      # waiting, not processing
                         await asyncio.sleep(throttle.extra_delay)
                         continue
                     started = time.monotonic()

@@ -22,9 +22,9 @@ from ..backfill.state import read_db_pressure
 from ..backfill.throttle import Throttle, rate_limit_delay
 from ..indexer import index_ids_detailed
 from ..log_safety import safe_error
-from . import config, documents, failures
+from . import config, documents, failures, reindex as search_copy
 from .db import delete, insert, rpc, select
-from .sync import sync_rows
+from .sync import mark, sync_rows
 
 logger = logging.getLogger(__name__)
 
@@ -42,11 +42,19 @@ def loop_age_sec() -> float | None:
     return None if _last_tick is None else time.monotonic() - _last_tick
 
 
-def clean_settings(raw: dict[str, Any]) -> dict[str, int]:
+def limits(action: str | None = None) -> tuple[dict[str, int], dict[str, int]]:
+    """(highest allowed values, starting values)"""
+    if action in ("reindex", "switch_index"):
+        return {"max_rows": 100_000_000, "batch_size": config.REINDEX_MAX_BATCH, "concurrency": 1,
+                "rows_per_minute": config.REINDEX_MAX_PER_MINUTE}, config.REINDEX_DEFAULTS
+    return {"max_rows": config.JOB_MAX_ROWS, "batch_size": config.JOB_MAX_BATCH,
+            "concurrency": config.JOB_MAX_CONCURRENCY, "rows_per_minute": 6000}, config.JOB_DEFAULTS
+
+
+def clean_settings(raw: dict[str, Any], action: str | None = None) -> dict[str, int]:
     """Server-side limits; whatever the browser sends."""
-    caps = {"max_rows": config.JOB_MAX_ROWS, "batch_size": config.JOB_MAX_BATCH,
-            "concurrency": config.JOB_MAX_CONCURRENCY, "rows_per_minute": 6000}
-    return {k: max(1, min(int(raw.get(k) or config.JOB_DEFAULTS[k]), caps[k])) for k in caps}
+    caps, start = limits(action)
+    return {k: max(1, min(int(raw.get(k) or start[k]), caps[k])) for k in caps}
 
 
 # ── What one batch does. Each takes naukri_candidates ids. ─────────────────
@@ -131,6 +139,7 @@ async def _id_batches(client: httpx.AsyncClient, job: dict) -> AsyncIterator[tup
 class Runner:
     def __init__(self, client: httpx.AsyncClient, job: dict):
         self.client, self.job, self.throttle = client, job, Throttle()
+        self.must_finish = False     # past the point where stopping would leave search incomplete
 
     async def save(self, position: Any, counts: dict[str, int], items: list[dict] | None = None, note: str | None = None) -> None:
         state = await rpc(self.client, "pipeline_job_progress", {
@@ -138,6 +147,8 @@ class Runner:
             "p_items": items or [], "p_note": note})
         if state == "lost":
             raise Stop(None)
+        if self.must_finish:
+            return
         if state == "pausing":
             raise Stop("paused")
         if state == "cancelling":
@@ -154,12 +165,24 @@ class Runner:
     async def before_batch(self) -> None:
         while True:
             reason = self.throttle.database_pressure(await read_db_pressure(self.client))
-            if reason:
+            if reason and not self.must_finish:
                 raise Stop("paused", f"paused by itself: {reason}")
             if not self.throttle.under_pressure:
                 return
             await self.save(None, {}, note="waiting: the database is busy")
             await self.breathe(self.throttle.extra_delay)
+
+    async def pace(self, rows: int, seconds: float, errors: int) -> None:
+        reason = self.throttle.after_page(seconds=seconds, rows=rows, errors=errors, settings=1)
+        if reason and not self.must_finish:
+            raise Stop("paused", f"paused by itself: {reason}")
+        await self.breathe(max(self.throttle.extra_delay, rate_limit_delay(rows, seconds, self.job["settings"]["rows_per_minute"])))
+
+    async def reindex(self) -> str | None:
+        return await search_copy.reindex(self)
+
+    async def switch_index(self) -> str | None:
+        return await search_copy.switch_index(self)
 
     async def rows(self) -> str | None:
         s, act = self.job["settings"], ROW_ACTIONS[self.job["action"]]
@@ -170,6 +193,8 @@ class Runner:
             if len(ids) > left:
                 ids = ids[:left]
             await self.before_batch()
+            if not self.job["dry_run"]:
+                await mark(self.client, "jobs", {"sync": "master"}.get(self.job["action"], self.job["action"]), ids, job=self.job["id"])
             started = time.monotonic()
             results = await self.attempt(lambda: act(self.client, ids, self.job))
             seconds = time.monotonic() - started
@@ -178,10 +203,7 @@ class Runner:
                 counts[r["outcome"]] = counts.get(r["outcome"], 0) + 1
             left -= len(ids)
             await self.save(position, counts, [{"id": r["id"], "outcome": r["outcome"], "error": r.get("error")} for r in results])
-            reason = self.throttle.after_page(seconds=seconds, rows=len(ids), errors=counts.get("failed", 0), settings=1)
-            if reason:
-                raise Stop("paused", f"paused by itself: {reason}")
-            await self.breathe(max(self.throttle.extra_delay, rate_limit_delay(len(ids), seconds, s["rows_per_minute"])))
+            await self.pace(len(ids), seconds, counts.get("failed", 0))
         return None
 
     async def find_unsynced(self) -> str | None:

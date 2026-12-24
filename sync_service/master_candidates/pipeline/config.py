@@ -30,6 +30,13 @@ JOB_MAX_BATCH = _int("MC_JOB_MAX_BATCH", 100)
 JOB_MAX_CONCURRENCY = _int("MC_JOB_MAX_CONCURRENCY", 3)
 JOB_DEFAULTS = {"max_rows": 500, "batch_size": 25, "concurrency": 1, "rows_per_minute": 120}
 
+# Rewriting the whole search index. Test runs only need MC_JOBS_ENABLED; everything that writes needs this too.
+REINDEX_ENABLED = _flag("MC_REINDEX_ENABLED")
+REINDEX_MAX_BATCH = _int("MC_REINDEX_MAX_BATCH", 500)
+REINDEX_MAX_PER_MINUTE = _int("MC_REINDEX_MAX_PER_MINUTE", 12000)
+REINDEX_DEFAULTS = {"max_rows": 1000, "batch_size": 200, "concurrency": 1, "rows_per_minute": 3000}
+TS_MEMORY_LIMIT_MB = _int("MC_TS_MEMORY_LIMIT_MB", 6144)    # the container limit in docker-compose.yml
+
 # Nightly inventory count and clean-up. Hour in Asia/Kolkata.
 NIGHTLY_ENABLED = _flag("MC_PIPELINE_NIGHTLY_ENABLED")
 NIGHTLY_HOUR = _int("MC_PIPELINE_NIGHTLY_HOUR", 3)

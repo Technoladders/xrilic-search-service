@@ -22,16 +22,16 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Request
 from .. import indexer
 from ..backfill.api import require_global_superadmin
 from ..log_safety import safe_error
-from . import config, documents, explain, jobs, sync
+from . import config, documents, explain, jobs, reindex, sync
 from .db import insert, rpc, select
 
 logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/mc/admin/pipeline", tags=["candidate_pipeline"])
 
 FILTER_KEYS = {"from", "to", "activity", "completeness", "master", "index", "failed", "retry", "needs_source", "login_needed",
-               "enrich_failed", "method", "source", "job", "job_outcome", "operator", "q"}
+               "enrich_failed", "method", "source", "job", "job_outcome", "operator", "q", "processing", "last_job"}
 UUID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
-ACTIONS = ("sync", "index", "verify", "find_unsynced", "inventory")
+ACTIONS = ("sync", "index", "verify", "find_unsynced", "inventory", "reindex", "switch_index")
 
 
 # ── Helpers ────────────────────────────────────────────────────────────────
@@ -281,7 +281,20 @@ async def job_list(_: str = Depends(viewer)) -> Any:
         return rows
     return {"jobs": await cached("jobs", 2, load), "worker_enabled": config.JOBS_ENABLED,
             "limits": {"max_rows": config.JOB_MAX_ROWS, "batch_size": config.JOB_MAX_BATCH, "concurrency": config.JOB_MAX_CONCURRENCY},
-            "defaults": config.JOB_DEFAULTS}
+            "defaults": config.JOB_DEFAULTS, "reindex": {"enabled": config.REINDEX_ENABLED, "limits": jobs.limits("reindex")[0], "defaults": config.REINDEX_DEFAULTS}}
+
+
+@router.get("/search-copies")
+async def search_copies(_: str = Depends(viewer)) -> dict:
+    async def load() -> dict:
+        async with httpx.AsyncClient() as client:
+            try:
+                return {"in_place": await reindex.plan(client, "in_place"), "new_copy": await reindex.plan(client, "new_copy"),
+                        **await reindex.copies(client), "enabled": config.REINDEX_ENABLED}
+            except httpx.HTTPError as e:
+                logger.warning(f"[mc-pipeline] search copies: {safe_error(e)}")
+                raise HTTPException(502, "The search index did not answer.")
+    return await cached("search-copies", 10, load)
 
 
 @router.get("/audit")
@@ -303,6 +316,19 @@ def _target(b: dict) -> dict:
 async def job_preview(request: Request, _: str = Depends(viewer)) -> dict:
     """How many people, who is left out and why, and how long it may take."""
     b = await body_of(request)
+    if b.get("action") == "reindex":
+        s = jobs.clean_settings(b.get("settings") or {}, "reindex")
+        if b.get("mode") not in ("in_place", "new_copy"):
+            raise HTTPException(422, "choose how to rebuild")
+        async with httpx.AsyncClient() as client:
+            try:
+                p = await reindex.plan(client, b["mode"])
+            except httpx.HTTPError:
+                raise HTTPException(502, "The search index did not answer.")
+        will = p["people"] if b["mode"] == "new_copy" else min(p["people"], s["max_rows"])
+        # two for reading and saving a step, one for the load check
+        return {**p, "total": p["people"], "exact": False, "will_process": will, "settings": s, "minutes": round(will / s["rows_per_minute"], 2),
+                "requests": -(-will // s["batch_size"]) * 3, "excluded": []}
     action, target, s = b.get("action"), _target(b), jobs.clean_settings(b.get("settings") or {})
     if action not in jobs.ROW_ACTIONS:
         raise HTTPException(422, "nothing to preview for this action")
@@ -323,8 +349,38 @@ async def job_preview(request: Request, _: str = Depends(viewer)) -> dict:
     if total > will:
         excluded.append({"reason": f"Over the limit of {s['max_rows']} people for one job", "count": total - will, "of_sample": None})
     return {"total": total, "exact": exact, "will_process": will, "excluded": excluded, "settings": s,
-            "minutes": round(will / s["rows_per_minute"], 1), "minutes_note": "at the chosen speed limit; the job can take longer",
+            "minutes": round(will / s["rows_per_minute"], 2), "minutes_note": "at the chosen speed limit; the job can take longer",
             "requests": {"sync": will * 5, "index": 0, "verify": 0}[action] + -(-will // s["batch_size"]) * 6}
+
+
+async def _reindex_target(b: dict, action: str, dry: bool) -> dict:
+    """Typed confirmation, the server switch and every blocker are checked here, not only in the page."""
+    if action == "switch_index":
+        if b.get("to") not in ("new", "previous"):
+            raise HTTPException(422, "choose a copy")
+        target, word = {"to": b["to"]}, "SWITCH"
+    else:
+        if b.get("mode") not in ("in_place", "new_copy"):
+            raise HTTPException(422, "choose how to rebuild")
+        target, word = {"mode": b["mode"]}, "REINDEX"
+        if dry:
+            return target
+    if not config.REINDEX_ENABLED:
+        raise HTTPException(409, "Rebuilding the index is switched off on the server (MC_REINDEX_ENABLED).")
+    if b.get("confirm") != word:
+        raise HTTPException(422, f"Type {word} to confirm.")
+    async with httpx.AsyncClient() as client:
+        try:
+            if action == "reindex":
+                blockers = (await reindex.plan(client, b["mode"]))["blockers"]
+            else:
+                c = (await reindex.copies(client))[b["to"]]
+                blockers = [] if c and c.get("ready") else ["There is no checked copy to move to."]
+        except httpx.HTTPError:
+            raise HTTPException(502, "The search index did not answer.")
+    if blockers:
+        raise HTTPException(409, " ".join(blockers))
+    return target
 
 
 @router.post("/jobs", status_code=201)
@@ -342,13 +398,16 @@ async def job_create(request: Request, user: str = Depends(require_global_supera
         target = {"since": f"{f['from']}T00:00:00+05:30"}
     elif action == "inventory":
         target, dry = {}, False
+    elif action in ("reindex", "switch_index"):
+        target = await _reindex_target(b, action, dry)
+        dry = dry and action == "reindex"
     else:
         target = _target(b)
     key = str(b.get("key") or "")
     if not 8 <= len(key) <= 80:
         raise HTTPException(422, "a request key is required")
     r = await call("pipeline_job_create", {
-        "p_action": action, "p_target": target, "p_settings": jobs.clean_settings(b.get("settings") or {}), "p_dry_run": dry,
+        "p_action": action, "p_target": target, "p_settings": jobs.clean_settings(b.get("settings") or {}, action), "p_dry_run": dry,
         "p_actor": user, "p_actor_name": await _name(user), "p_key": key, "p_estimated": b.get("estimated")})
     clear_cache()
     if r.get("reason") == "already_active":
@@ -367,6 +426,28 @@ async def job_command(job_id: str, command: str, user: str = Depends(require_glo
             "not_found": "This job no longer exists.", "already_active": "Another job of this kind is active.",
             "not_possible": f"Not possible while the job is {r.get('status')}."}[r["reason"]])
     return r
+
+
+@router.post("/search-copies/remove")
+async def remove_copy(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+    b = await body_of(request)
+    if b.get("which") not in ("new", "previous") or b.get("confirm") != "REMOVE":
+        raise HTTPException(422, "Type REMOVE to confirm.")
+    if not config.REINDEX_ENABLED:
+        raise HTTPException(409, "Rebuilding the index is switched off on the server (MC_REINDEX_ENABLED).")
+    if await _read("pipeline_jobs", {"select": "id", "action": "in.(reindex,switch_index)", "limit": "1",
+                                     "status": "in.(queued,running,pausing,paused,cancelling)"}):
+        raise HTTPException(409, "A rebuild or a move is still active. Finish or cancel it first.")
+    async with httpx.AsyncClient() as client:
+        try:
+            name = await reindex.discard(client, b["which"])
+        except ValueError as e:
+            raise HTTPException(409, str(e))
+        except httpx.HTTPError:
+            raise HTTPException(502, "The search index did not answer.")
+        await insert(client, "pipeline_audit", {"actor": user, "actor_name": await _name(user), "action": "search_copy_removed", "detail": {"collection": name}})
+    clear_cache()
+    return {"removed": name}
 
 
 @router.post("/retry")

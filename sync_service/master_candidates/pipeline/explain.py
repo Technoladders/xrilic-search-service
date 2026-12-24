@@ -34,6 +34,8 @@ STAGES = {"capture": "Saving the capture", "full_profile": "Collecting the full 
           "index": "Updating the search index"}
 
 
+PROCESSING = {"master": "Master profile is being updated now", "index": "Search index is being updated now", "verify": "Being checked in search now",
+              "full_profile": "Full profile is being collected now"}
 MATCHED = {
     "new": "a new master profile was created",
     "email_phone": "matched by email and phone",
@@ -102,8 +104,10 @@ def describe(row: dict) -> dict[str, Any]:
         s = ("good", "Candidate available in search, age of the data unknown", None)
     else:
         s = ("unknown", "Indexed; not verified in search just now", "verify")
+    if row.get("processing"):
+        s = ("wait", PROCESSING[row["processing"]], None)
     tone, text, action = s
-    if action is None and row["completeness"] not in ("full",):
+    if action is None and not row.get("processing") and row["completeness"] not in ("full",):
         action = "collect"
     out = {"tone": tone, "text": text, "action": action, "completeness_text": COMPLETENESS[row["completeness"]],
            "enrichment": enrichment(row), "searchable": True if doc in ("available", "stale", "undated") else False if doc == "missing" else None}

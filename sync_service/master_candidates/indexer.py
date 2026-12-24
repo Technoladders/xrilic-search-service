@@ -402,6 +402,11 @@ async def _retry_failures(client: httpx.AsyncClient) -> None:
     logger.info(f"[mc-index] retried {len(ids)}: indexed={len(indexed)} failed={len(failures)} gone={len(gone)}")
 
 
+async def _mark(client: httpx.AsyncClient, ids: list[str]) -> None:
+    from .pipeline.sync import mark      # here, because pipeline imports this module
+    await mark(client, "index", "index", ids, kind="master")
+
+
 async def _run_cycle(client: httpx.AsyncClient) -> float:
     """One poll cycle. Returns how long to sleep before the next one."""
     ctrl = await read_control(client, PROCESS)
@@ -442,6 +447,7 @@ async def _run_cycle(client: httpx.AsyncClient) -> float:
                 started = True
                 await run.start(cursor_before=ctrl.cursor_updated_at)
 
+            await _mark(client, [str(r["id"]) for r in rows])
             docs, failures = _build_docs(rows)
             indexed, rejected = await upsert_batch_detailed(client, docs)
             failures += rejected
@@ -468,9 +474,12 @@ async def _run_cycle(client: httpx.AsyncClient) -> float:
         else:
             note = f"batch_cap after {run.batches} batches"
         await _retry_failures(client)
+        if started:
+            await _mark(client, [])
     except Exception as e:
         # Otherwise the run row stays 'running' forever.
         if started:
+            await _mark(client, [])
             await run.finish("error", cursor_after=cursor_ts, note=f"stopped: {safe_error(e)}")
         raise
 

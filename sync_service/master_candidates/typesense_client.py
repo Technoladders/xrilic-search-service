@@ -12,7 +12,7 @@ import httpx
 
 from .log_safety import redact
 from .config import (
-    TYPESENSE_BASE, TS_HEADERS, TS_COLLECTION, TS_SUGGESTIONS_COLLECTION,
+    TYPESENSE_BASE, TS_ALIAS_FIRST_TARGET, TS_HEADERS, TS_COLLECTION, TS_SUGGESTIONS_COLLECTION,
     SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_TYPESENSE, HTTP_TIMEOUT_SUPABASE,
 )
 
@@ -206,6 +206,17 @@ async def ensure_collection(client: httpx.AsyncClient) -> None:
         return
     if r.status_code != 404:
         r.raise_for_status()
+    if TS_ALIAS_FIRST_TARGET:
+        # MC_COLLECTION_NAME is meant to be an alias and does not exist yet. Creating a
+        # collection of that name would give recruiters an empty search, so point the alias
+        # at the collection in use until now, or fail.
+        r = await client.get(f"{TYPESENSE_BASE}/collections/{TS_ALIAS_FIRST_TARGET}", headers=TS_HEADERS, timeout=HTTP_TIMEOUT_TYPESENSE)
+        r.raise_for_status()
+        r = await client.put(f"{TYPESENSE_BASE}/aliases/{TS_COLLECTION}", headers=TS_HEADERS,
+                             json={"collection_name": TS_ALIAS_FIRST_TARGET}, timeout=HTTP_TIMEOUT_TYPESENSE)
+        r.raise_for_status()
+        logger.info(f"typesense: alias '{TS_COLLECTION}' now points at '{TS_ALIAS_FIRST_TARGET}'")
+        return
 
     logger.info(f"typesense: creating collection '{TS_COLLECTION}'")
     r = await client.post(

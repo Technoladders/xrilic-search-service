@@ -59,6 +59,8 @@ services:
       MC_JOBS_ENABLED:              "false"   # admin jobs
       MC_SYNC_ENABLED:              "false"   # continuous Naukri to master sync
       MC_PIPELINE_NIGHTLY_ENABLED:  "false"   # nightly count and clean-up
+      MC_REINDEX_ENABLED:           "false"   # rewriting the whole search index; test runs work without it
+      MC_TS_MEMORY_LIMIT_MB:        "6144"    # keep equal to the typesense memory limit below
 
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

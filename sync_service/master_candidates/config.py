@@ -28,6 +28,8 @@ TS_HEADERS = {
     "Content-Type":        "application/json",
 }
 TS_COLLECTION = os.environ.get("MC_COLLECTION_NAME", "master_candidates_v1")
+# Set once, when MC_COLLECTION_NAME becomes an alias: the collection it first points at.
+TS_ALIAS_FIRST_TARGET = os.environ.get("MC_ALIAS_FIRST_TARGET", "")
 
 # Dedicated suggestion/autocomplete collection — deliberately separate from
 # TS_COLLECTION so autocomplete never queries the 1M+ candidate collection at

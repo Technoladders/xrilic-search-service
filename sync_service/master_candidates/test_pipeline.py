@@ -103,5 +103,5 @@ def test_cache_asks_once_for_many_viewers():
 def test_everything_that_changes_data_checks_the_role_uncached():
     for r in api.router.routes:
         deps = {d.call for d in r.dependant.dependencies}
-        writes = r.endpoint.__name__ in ("job_create", "job_command", "retry", "switch")
+        writes = r.endpoint.__name__ in ("job_create", "job_command", "retry", "switch", "remove_copy")
         assert (api.require_global_superadmin if writes else api.viewer) in deps, r.path
