@@ -105,3 +105,24 @@ def test_everything_that_changes_data_checks_the_role_uncached():
         deps = {d.call for d in r.dependant.dependencies}
         writes = r.endpoint.__name__ in ("job_create", "job_command", "retry", "switch", "remove_copy")
         assert (api.require_global_superadmin if writes else api.viewer) in deps, r.path
+
+
+def test_a_too_broad_selection_costs_the_database_only_once(monkeypatch):
+    import httpx
+    api.clear_cache()
+    asked = []
+
+    async def slow(client, name, args):
+        asked.append(args)
+        r = httpx.Response(500, json={"code": "57014"}, request=httpx.Request("POST", "http://db/rpc"))
+        raise httpx.HTTPStatusError("timeout", request=r.request, response=r)
+    monkeypatch.setattr(api, "rpc", slow)
+
+    def ask(f):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(api.call("pipeline_count", {"f": f}))
+        assert e.value.status_code == 422
+        return e.value.detail
+    assert "Find people missing in master" in ask({"master": "missing"}) and "Find people" in ask({"master": "missing"})
+    assert len(asked) == 1
+    assert "date range" in ask({"master": "synced"}) and len(asked) == 2      # another selection is asked on its own

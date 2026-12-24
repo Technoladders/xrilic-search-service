@@ -10,6 +10,7 @@ the database is asked once per interval.
 """
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
@@ -73,10 +74,27 @@ async def cached(key: str, seconds: float, load: Callable[[], Awaitable[Any]]) -
 
 def clear_cache() -> None:
     _cache.clear()
+    _broad.clear()
+
+
+# Selections the database gave up on. An open page asks again every minute; without this memory each time would cost the
+# database the full 8 seconds again.
+_broad: dict[str, float] = {}
+BROAD_SECONDS = 600
+
+
+def _too_broad(args: dict | None) -> HTTPException:
+    if ((args or {}).get("f") or {}).get("master") in ("missing", "absent"):
+        return HTTPException(422, "Comparing everyone with master takes too long for a live list. Add a capture date, "
+                                  "or start 'Find people missing in master' in Jobs & Backfill.")
+    return HTTPException(422, "This selection is too broad to read quickly. Add a date range or another filter.")
 
 
 async def call(name: str, args: dict | None = None) -> Any:
     """RPC with answers a person can act on instead of a bare 500."""
+    key = f"{name}:{json.dumps(args or {}, sort_keys=True, default=str)}"
+    if _broad.get(key, 0) > time.monotonic():
+        raise _too_broad(args)
     async with httpx.AsyncClient() as client:
         try:
             return await rpc(client, name, args)
@@ -88,7 +106,10 @@ async def call(name: str, args: dict | None = None) -> Any:
                 pass
             code = body.get("code")
             if code == "57014":
-                raise HTTPException(422, "This selection is too broad to read quickly. Add a date range or another filter.")
+                if len(_broad) > 300:
+                    _broad.clear()
+                _broad[key] = time.monotonic() + BROAD_SECONDS
+                raise _too_broad(args)
             if code == "P0001":      # raised on purpose by our own functions
                 raise HTTPException(422, str(body.get("message"))[:200])
             if code in ("PGRST202", "42883", "42P01"):
