@@ -28,6 +28,15 @@ def test_deploy_sets_a_modest_backfill_concurrency():
     assert 'echo "MC_BACKFILL_CONCURRENCY=5" >> .env' in DEPLOY
 
 
+def test_compose_passes_the_same_settings_to_the_container():
+    # compose hard-codes these, so the .env written by deploy.yml can't
+    # override them: this file, not deploy.yml, decides what runs.
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert 'MC_BACKFILL_CONCURRENCY: "5"' in compose
+    assert 'MC_INGEST_ENABLED:     "false"' in compose
+    assert 'echo "MC_INGEST_ENABLED=false" >> .env' in DEPLOY
+
+
 def test_default_backfill_concurrency_is_modest(monkeypatch):
     monkeypatch.delenv("MC_BACKFILL_CONCURRENCY", raising=False)
     from master_candidates.backfill import config

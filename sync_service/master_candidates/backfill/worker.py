@@ -59,7 +59,7 @@ _stop_event = asyncio.Event()
 # them by name.
 SELECT_FIELDS = (
     "id,updated_at,email,phone,about,work_summary,exp_total_months,"
-    "key_skills_array,functional_area,email_verified,phone_verified,it_skills,"
+    "key_skills_array,key_skills_from_html,functional_area,email_verified,phone_verified,it_skills,"
     "encrypted_username,sid,parent_sid,naukri_user_id,naukri_res_id,name,"
     "curr_designation,photo_url,current_location,industry,curr_organization,"
     "historical_employment,education,education_summary,certifications_array,"

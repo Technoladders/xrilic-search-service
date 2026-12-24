@@ -10,14 +10,15 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
-from .config import SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
+from .config import INDEX_SETTLE_SEC, SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
 from .state import RunLog, advance_cursor, heartbeat, read_control
-from .typesense_client import upsert_batch, delete_id
+from .typesense_client import upsert_batch, upsert_batch_detailed
 
 logger = logging.getLogger(__name__)
 
@@ -221,21 +222,51 @@ def transform_row(row: dict[str, Any]) -> dict[str, Any]:
 
 # ── Fetch page of rows updated after cursor ────────────────────────────────
 async def _fetch_updated_since(
-    client: httpx.AsyncClient, cursor: str | None, batch_size: int
+    client: httpx.AsyncClient,
+    after_ts: str | None,
+    after_id: str | None,
+    settled_before: str,
+    batch_size: int,
 ) -> list[dict]:
-    params = {
-        "select": SELECT_COLUMNS,
-        "order":  "updated_at.asc",
-        "limit":  str(batch_size),
-    }
-    if cursor:
-        params["updated_at"] = f"gt.{cursor}"
+    """One page ordered by (updated_at, id).
+
+    The id tie-break stops rows that share a timestamp from being skipped at
+    a page edge. `settled_before` leaves out rows written in the last few
+    seconds: updated_at is the START time of the writing transaction, so a
+    slower transaction can commit behind a cursor that already moved on.
+
+    `updated_at=gte` is redundant with the OR but gives Postgres an index
+    condition; see backfill/worker.py::fetch_page for the incident."""
+    params: list[tuple[str, str]] = [
+        ("select", SELECT_COLUMNS),
+        ("order", "updated_at.asc,id.asc"),
+        ("limit", str(batch_size)),
+        ("updated_at", f"lte.{settled_before}"),
+    ]
+    if after_ts and after_id:
+        params.append(("updated_at", f"gte.{after_ts}"))
+        params.append(("or", f"(updated_at.gt.{after_ts},and(updated_at.eq.{after_ts},id.gt.{after_id}))"))
+    elif after_ts:
+        params.append(("updated_at", f"gt.{after_ts}"))
     r = await client.get(
         f"{SUPABASE_REST}/master_candidates",
         headers=SB_HEADERS, params=params, timeout=HTTP_TIMEOUT_SUPABASE,
     )
     r.raise_for_status()
     return r.json()
+
+
+def _build_docs(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Transform rows one at a time so a malformed row is reported instead of
+    blocking the cursor for everyone behind it. Only the exception type is
+    kept: its message can quote candidate data."""
+    docs, failures = [], []
+    for row in rows:
+        try:
+            docs.append(transform_row(row))
+        except Exception as e:
+            failures.append({"id": str(row.get("id")), "error": f"transform_failed: {type(e).__name__}"})
+    return docs, failures
 
 
 # ── Index a specific list of ids on demand (used by webhook) ──────────────
@@ -255,74 +286,99 @@ async def index_ids(client: httpx.AsyncClient, ids: list[str]) -> tuple[int, lis
 
 
 # ── Background loop ────────────────────────────────────────────────────────
+PROCESS = "index"
+MAX_BATCHES_PER_CYCLE = 20
+ERROR_SLEEP_SEC = 15
+
+# Liveness of the loop itself, reported by /health. monotonic() so a clock
+# change on the host can't make a healthy loop look dead.
+_last_tick: float | None = None
+
+
+def loop_age_sec() -> float | None:
+    """Seconds since the loop last made progress; None if it never started."""
+    return None if _last_tick is None else time.monotonic() - _last_tick
+
+
+def _mark_tick() -> None:
+    global _last_tick
+    _last_tick = time.monotonic()
+
+
+async def _run_cycle(client: httpx.AsyncClient) -> float:
+    """One poll cycle. Returns how long to sleep before the next one."""
+    ctrl = await read_control(client, PROCESS)
+    if not ctrl:
+        logger.warning("[mc-index] no control row; sleeping 30s")
+        return 30
+
+    await heartbeat(client, PROCESS)
+    if not ctrl.should_run:
+        return min(ctrl.poll_interval_sec, 30)
+
+    run = RunLog(client, PROCESS)
+    await run.start(cursor_before=ctrl.cursor_updated_at)
+    cursor_ts = ctrl.cursor_updated_at
+    # The control table's generic second cursor column. For this process it
+    # holds the last indexed master_candidates.id.
+    cursor_id = ctrl.cursor_naukri_id
+    status, note = "ok", None
+
+    try:
+        for _ in range(MAX_BATCHES_PER_CYCLE):
+            _mark_tick()
+            settled = (datetime.now(timezone.utc) - timedelta(seconds=INDEX_SETTLE_SEC)).isoformat()
+            rows = await _fetch_updated_since(client, cursor_ts, cursor_id, settled, ctrl.batch_size)
+            if not rows:
+                break
+
+            docs, failures = _build_docs(rows)
+            indexed, rejected = await upsert_batch_detailed(client, docs)
+            failures += rejected
+            for f in failures:
+                logger.error(f"[mc-index] document failed master_id={f['id']} error={f['error']}")
+            run.bump(batches=1, processed=len(rows), indexed=indexed, errors=len(failures),
+                     first_error=f"{failures[0]['id']}: {failures[0]['error']}" if failures else None)
+
+            cursor_ts, cursor_id = rows[-1]["updated_at"], str(rows[-1]["id"])
+            await advance_cursor(client, PROCESS, cursor_updated_at=cursor_ts, cursor_naukri_id=cursor_id)
+
+            # A full cycle can outlast the 2 minutes after which the status
+            # RPC calls a worker stale.
+            await heartbeat(client, PROCESS)
+
+            # Respect the UI toggle mid-cycle
+            fresh = await read_control(client, PROCESS)
+            if not fresh or not fresh.should_run:
+                status = "paused_mid_run"
+                break
+        else:
+            note = f"batch_cap after {run.batches} batches"
+    except Exception as e:
+        # Otherwise the run row stays 'running' forever. str(e) is safe here:
+        # httpx errors carry a URL and status, never a response body.
+        await run.finish("error", cursor_after=cursor_ts, note=f"crashed: {type(e).__name__}: {str(e)[:200]}")
+        raise
+
+    if note is None:
+        note = (f"processed={run.rows_processed} indexed={run.rows_indexed} failed={run.errors_count}"
+                if run.batches else "no_new_rows")
+    await run.finish(status, cursor_after=cursor_ts, note=note)
+    return ctrl.poll_interval_sec
+
+
 async def run_index_loop() -> None:
-    """
-    Polling loop with the exact cadence pattern from your existing poller.py:
-    read control, tick, sleep. Cursor and heartbeat live in Supabase so state
-    survives container restarts.
-    """
+    """Poll forever. Cursor and heartbeat live in Supabase, so state survives
+    restarts. Every await that can fail sits inside the try: a single failed
+    control read outside it used to end this task for good while the API
+    stayed healthy."""
     logger.info("[mc-index] starting index loop")
     async with httpx.AsyncClient() as client:
         while True:
+            _mark_tick()
             try:
-                ctrl = await read_control(client, "index")
-                if not ctrl:
-                    logger.warning("[mc-index] no control row; sleeping 30s")
-                    await asyncio.sleep(30)
-                    continue
-
-                await heartbeat(client, "index")
-
-                if not ctrl.should_run:
-                    await asyncio.sleep(min(ctrl.poll_interval_sec, 30))
-                    continue
-
-                run = RunLog(client, "index")
-                await run.start(cursor_before=ctrl.cursor_updated_at)
-
-                cursor = ctrl.cursor_updated_at
-                did_work = False
-                hit_batch_cap = True
-
-                # Process up to N batches per cycle to keep loop responsive
-                for _ in range(20):
-                    rows = await _fetch_updated_since(client, cursor, ctrl.batch_size)
-                    if not rows:
-                        hit_batch_cap = False
-                        break
-                    docs = [transform_row(row) for row in rows]
-                    ok, errors = await upsert_batch(client, docs)
-                    run.bump(batches=1, processed=len(rows), indexed=ok,
-                             errors=len(errors),
-                             first_error=errors[0] if errors else None)
-                    cursor = rows[-1]["updated_at"]
-                    await advance_cursor(client, "index", cursor_updated_at=cursor)
-                    did_work = True
-
-                    # Mid-run pause check — respect UI toggle mid-cycle
-                    fresh = await read_control(client, "index")
-                    if not fresh or not fresh.should_run:
-                        await run.finish("paused_mid_run", cursor_after=cursor)
-                        hit_batch_cap = False
-                        did_work = False  # already finished
-                        break
-
-                if did_work:
-                    note = (f"batch_cap after {run.batches} batches"
-                            if hit_batch_cap
-                            else f"processed={run.rows_processed} indexed={run.rows_indexed}")
-                    await run.finish("ok", cursor_after=cursor, note=note)
-                elif hit_batch_cap:
-                    # loop exited via break with did_work already False (rare)
-                    pass
-                else:
-                    await run.finish("ok", cursor_after=cursor, note="no_new_rows")
-
+                delay = await _run_cycle(client)
             except Exception as e:
-                logger.exception(f"[mc-index] loop error: {e}")
-                await asyncio.sleep(15)
-
-            # Sleep between cycles
-            ctrl = await read_control(client, "index")
-            interval = ctrl.poll_interval_sec if ctrl else 60
-            await asyncio.sleep(interval)
+                logger.exception(f"[mc-index] cycle failed: {type(e).__name__}")
+                delay = ERROR_SLEEP_SEC
+            await asyncio.sleep(delay)

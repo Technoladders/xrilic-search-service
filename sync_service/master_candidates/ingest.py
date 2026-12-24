@@ -40,6 +40,7 @@ from .config import (
     SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE,
     SUPABASE_URL, SUPABASE_SERVICE_KEY,
 )
+from .backfill.mapping import source_skills
 from .state import RunLog, advance_cursor, heartbeat, read_control
 
 logger = logging.getLogger(__name__)
@@ -284,7 +285,7 @@ def map_row(row: dict[str, Any]) -> dict[str, Any]:
     exp_months = row.get("exp_total_months") or 0
     exp_years  = round((exp_months / 12) * 10) / 10 if exp_months else None
 
-    skills = [str(s) for s in (row.get("key_skills_array") or []) if s]
+    skills = source_skills(row)
     functional_area = row.get("functional_area")
 
     available_emails = ([{
@@ -560,5 +561,10 @@ async def run_ingest_loop() -> None:
                         logger.warning(f"[mc-ingest] failed to finalize crashed run: {finish_err}")
                 await asyncio.sleep(15)
 
-            ctrl = await read_control(client, "ingest")
+            # Guarded: an exception here would end the loop for good.
+            try:
+                ctrl = await read_control(client, "ingest")
+            except Exception as e:
+                logger.warning(f"[mc-ingest] control read failed: {type(e).__name__}")
+                ctrl = None
             await asyncio.sleep(ctrl.poll_interval_sec if ctrl else 60)

@@ -44,7 +44,7 @@ services:
       # a running backfill must survive a container restart and keep going
       # until it finishes or a superadmin explicitly pauses/stops it.
       MC_BACKFILL_BATCH_SIZE:  "500"
-      MC_BACKFILL_CONCURRENCY: "20"
+      MC_BACKFILL_CONCURRENCY: "5"
       MC_BACKFILL_AUTO_RESUME: "true"
 
     healthcheck:

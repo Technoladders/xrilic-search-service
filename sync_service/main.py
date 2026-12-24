@@ -56,11 +56,12 @@ POLL_INTERVAL_SEC   = int(os.environ.get("POLL_INTERVAL_SEC", "60"))
 
 indexer: CandidateIndexer = None
 poller:  SyncPoller       = None
+mc_index_task: asyncio.Task | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global indexer, poller
+    global indexer, poller, mc_index_task
 
     # Re-applied here (not at module import time) with force=True: uvicorn
     # configures its own logging (defaulting to disable_existing_loggers)
@@ -115,7 +116,6 @@ async def lifespan(app: FastAPI):
     logger.info("[mc] schema fields NOT auto-migrated on boot — "
                 "trigger manually via POST /mc/admin/schema/ensure-fields")
 
-    mc_index_task = None
     mc_ingest_task = None
 
     if mc_config.INDEX_ENABLED:
@@ -188,7 +188,18 @@ app.include_router(mc_analytics.router)
 @app.get("/health")
 async def health():
     ts_ok = await indexer.ping() if indexer else False
-    return {"status": "ok", "typesense": ts_ok}
+    age = mc_indexer.loop_age_sec()
+    # Always HTTP 200: this is the container healthcheck, and search keeps
+    # working when only indexing has stopped. Alert on mc_index.running.
+    return {
+        "status": "ok",
+        "typesense": ts_ok,
+        "mc_index": {
+            "enabled": mc_config.INDEX_ENABLED,
+            "running": mc_index_task is not None and not mc_index_task.done(),
+            "last_tick_age_sec": None if age is None else round(age),
+        },
+    }
 
 
 @app.post("/webhook/talent-pool")

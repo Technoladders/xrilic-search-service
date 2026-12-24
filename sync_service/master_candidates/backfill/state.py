@@ -324,30 +324,39 @@ async def get_recent_errors(client: httpx.AsyncClient, limit: int) -> list[dict]
 
 
 async def get_unretried_error_source_ids(client: httpx.AsyncClient, limit: int) -> list[str]:
-    """Distinct source_row_ids from recent errors that don't yet have a
-    candidate_source_links row -- the worklist for POST /retry-errors.
-    Over-fetches from the errors table since some candidates will already
-    be linked by the time this runs (fixed by a later normal pass)."""
+    """Distinct source_row_ids whose latest error has not been followed by a
+    successful sync -- the worklist for POST /retry-errors. A row is settled
+    only if its candidate_source_links.last_synced_at is later than the
+    error; merely having a link is not enough, because a failed UPDATE of an
+    already-linked candidate also has one and used to be skipped forever.
+    Over-fetches since some rows will have been fixed by a later pass."""
     r = await client.get(
         f"{SUPABASE_REST}/master_candidates_backfill_errors",
         params={"source": f"eq.{SOURCE}", "order": "occurred_at.desc",
-                "select": "source_row_id", "limit": str(min(limit * 3, 3000))},
+                "select": "source_row_id,occurred_at", "limit": str(min(limit * 3, 3000))},
         headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
-    candidate_ids = list(dict.fromkeys(row["source_row_id"] for row in r.json()))
+    # Newest first, so the first time a row appears is its latest error.
+    latest_error: dict[str, Optional[datetime]] = {}
+    for row in r.json():
+        latest_error.setdefault(row["source_row_id"], _parse_iso(row.get("occurred_at")))
+    candidate_ids = list(latest_error)
     if not candidate_ids:
         return []
 
-    linked: set[str] = set()
+    settled: set[str] = set()
     chunk_size = 200
     for i in range(0, len(candidate_ids), chunk_size):
         chunk = candidate_ids[i:i + chunk_size]
         r2 = await client.get(
             f"{SUPABASE_REST}/candidate_source_links",
             params={"source": f"eq.{SOURCE}", "source_row_id": f"in.({','.join(chunk)})",
-                    "select": "source_row_id"},
+                    "select": "source_row_id,last_synced_at"},
             headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
         r2.raise_for_status()
-        linked.update(row["source_row_id"] for row in r2.json())
+        for row in r2.json():
+            synced, failed = _parse_iso(row.get("last_synced_at")), latest_error[row["source_row_id"]]
+            if synced and failed and synced > failed:
+                settled.add(row["source_row_id"])
 
-    return [i for i in candidate_ids if i not in linked][:limit]
+    return [i for i in candidate_ids if i not in settled][:limit]

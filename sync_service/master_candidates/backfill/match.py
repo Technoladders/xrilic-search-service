@@ -680,14 +680,23 @@ async def insert_merge_queue_row(client: httpx.AsyncClient, potential_dup_id: st
     r.raise_for_status()
 
 
-async def insert_new_master(client: httpx.AsyncClient, payload: dict, source: str) -> str:
-    row = build_insert_row(payload, source)
+# Never change this value: retries rely on it producing the same ids.
+_MASTER_ID_NAMESPACE = uuid_mod.UUID("5f0c1c0e-7d5b-4b7e-9a55-2f6f0c8f3a11")
+
+
+async def insert_new_master(client: httpx.AsyncClient, payload: dict, source: str, source_row_id: str) -> str:
+    """Insert under an id derived from the source row. The link and
+    identities are written by later, separate requests; if one of those
+    fails, a retry finds no link and lands here again. With a random id that
+    created a second master for the same person; now it reuses the first."""
+    master_id = str(uuid_mod.uuid5(_MASTER_ID_NAMESPACE, f"{source}:{source_row_id}"))
+    row = {**build_insert_row(payload, source), "id": master_id}
     r = await client.post(
-        f"{SUPABASE_REST}/master_candidates",
-        headers={**SB_HEADERS, "Prefer": "return=representation"},
+        f"{SUPABASE_REST}/master_candidates?on_conflict=id",
+        headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates,return=minimal"},
         json=row, timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
-    return r.json()[0]["id"]
+    return master_id
 
 
 async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payload: dict, source: str) -> None:
@@ -806,7 +815,7 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
                         source_row_id=source_row_id, ok=True, is_new=True, master_candidate_id=None,
                         match_method=match.match_method, match_confidence=match.match_confidence,
                         needs_review=match.needs_review)
-                new_id = await insert_new_master(client, payload, SOURCE)
+                new_id = await insert_new_master(client, payload, SOURCE, source_row_id)
                 await upsert_source_link(client, SOURCE, source_row_id, new_id,
                                           match.match_method, match.match_confidence)
                 await upsert_identities(client, new_id, payload, SOURCE)

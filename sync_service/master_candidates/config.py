@@ -51,6 +51,10 @@ DEFAULT_POLL_INTERVAL_SEC = int(os.environ.get("MC_POLL_INTERVAL_SEC", "60"))
 DEFAULT_BATCH_SIZE        = int(os.environ.get("MC_BATCH_SIZE", "500"))
 DEFAULT_CONCURRENCY       = int(os.environ.get("MC_CONCURRENCY", "10"))
 
+# Rows younger than this are left for the next cycle, so a transaction that
+# commits late can't fall behind the index cursor (see indexer.py).
+INDEX_SETTLE_SEC = int(os.environ.get("MC_INDEX_SETTLE_SEC", "30"))
+
 # ── Timeouts ───────────────────────────────────────────────────────────────
 HTTP_TIMEOUT_SUPABASE = 30.0
 HTTP_TIMEOUT_TYPESENSE = 20.0
