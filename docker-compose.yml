@@ -55,6 +55,11 @@ services:
       MC_INDEX_CATCHUP_ENABLED:     "false"   # a backlog older than 24 h waits for approval
       MC_SKIP_UNCHANGED:            "shadow"  # off | shadow (count only) | on
 
+      # Candidate Pipeline page. Each also needs its switch on that page.
+      MC_JOBS_ENABLED:              "false"   # admin jobs
+      MC_SYNC_ENABLED:              "false"   # continuous Naukri to master sync
+      MC_PIPELINE_NIGHTLY_ENABLED:  "false"   # nightly count and clean-up
+
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s

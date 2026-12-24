@@ -221,6 +221,11 @@ def transform_row(row: dict[str, Any]) -> dict[str, Any]:
         "current_ctc_display":     row.get("current_ctc_display"),
         "experience_display":      row.get("experience_display"),
         "notice_period_display":   row.get("notice_period_display"),
+
+        # Kept with the document but not part of the schema: which version of
+        # the master it shows, and when it was built (pipeline/documents.py).
+        "source_updated_at":       row.get("updated_at"),
+        "indexed_at":              datetime.now(timezone.utc).isoformat(),
     }
     return {k: v for k, v in doc.items() if v is not None}
 
@@ -470,6 +475,11 @@ async def _run_cycle(client: httpx.AsyncClient) -> float:
         raise
 
     if started:
+        try:   # only for the daily figures
+            await failure_store._rpc(client, "pipeline_ledger_add", {"p_stage": "index", "p_mode": "live", "p_method": "index_loop",
+                                     "p": {"rows": run.rows_processed, "changed": run.rows_indexed, "failed": run.errors_count}})
+        except Exception as e:
+            logger.info(f"[mc-index] daily figures not updated: {safe_error(e)}")
         await run.finish(status, cursor_after=cursor_ts, note=note or
                          f"processed={run.rows_processed} indexed={run.rows_indexed} failed={run.errors_count}")
     return ctrl.poll_interval_sec

@@ -46,3 +46,14 @@ def test_default_backfill_concurrency_is_modest(monkeypatch):
     finally:
         monkeypatch.undo()
         importlib.reload(config)
+
+
+def test_nothing_historical_starts_by_itself_after_a_deploy():
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    settings = dict(line.split("#")[0].strip().split(":", 1) for line in compose.splitlines()
+                    if line.strip().startswith("MC_") and ":" in line)
+    settings = {k: v.strip().strip('"') for k, v in settings.items()}
+    assert settings["MC_INDEX_CATCHUP_ENABLED"] == "false"
+    assert settings["MC_SYNC_ENABLED"] == settings["MC_JOBS_ENABLED"] == settings["MC_PIPELINE_NIGHTLY_ENABLED"] == "false"
+    assert settings["MC_SKIP_UNCHANGED"] == "shadow"
+    assert int(settings["MC_BACKFILL_MAX_CONCURRENCY"]) <= 5 and 0 < int(settings["MC_BACKFILL_MAX_ROWS_PER_RUN"]) <= 1000

@@ -43,6 +43,10 @@ from master_candidates import (
 )
 from master_candidates.backfill import api as mc_backfill_api
 from master_candidates.backfill import worker as mc_backfill_worker
+from master_candidates.pipeline import api as mc_pipeline_api
+from master_candidates.pipeline import config as mc_pipeline_config
+from master_candidates.pipeline import jobs as mc_pipeline_jobs
+from master_candidates.pipeline import sync as mc_pipeline_sync
 
 logger = logging.getLogger("sync_service")
 
@@ -149,6 +153,13 @@ async def lifespan(app: FastAPI):
     mc_backfill_worker.start_watchdog()
     logger.info("[mc-backfill] claim watchdog started")
 
+    # Candidate pipeline: off unless the environment AND the control row say so.
+    mc_pipeline_tasks = []
+    if mc_pipeline_config.SYNC_ENABLED:
+        mc_pipeline_tasks.append(asyncio.create_task(mc_pipeline_sync.run_sync_loop()))
+    if mc_pipeline_config.JOBS_ENABLED:
+        mc_pipeline_tasks.append(asyncio.create_task(mc_pipeline_jobs.run_jobs_loop()))
+
     # ------------------------------------------------------------------
 
     yield
@@ -170,6 +181,9 @@ async def lifespan(app: FastAPI):
 
     mc_backfill_worker.cancel_all()
 
+    for task in mc_pipeline_tasks:
+        task.cancel()
+
     logger.info("xrilic-search-service stopped.")
 
 
@@ -185,6 +199,7 @@ app.include_router(mc_search.router)
 app.include_router(mc_suggestions.router)
 app.include_router(mc_admin.router)
 app.include_router(mc_backfill_api.router)
+app.include_router(mc_pipeline_api.router)
 app.include_router(mc_analytics.router)
 
 
