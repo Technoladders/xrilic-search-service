@@ -149,3 +149,21 @@ async def test_try_claim_just_over_stale_cutoff_is_eligible():
     async with _client(recorder, get_rows, patch_rows) as client:
         result = await state.try_claim(client, "instance-a")
     assert result is True
+
+
+async def test_an_instance_can_restart_its_own_finished_run_at_once():
+    """Start right after a pause used to be refused for two minutes."""
+    fresh = datetime.now(timezone.utc).isoformat()
+    seen = []
+
+    def handler(request):
+        seen.append(request.method)
+        if request.method == "GET":
+            return httpx.Response(200, json=[{"desired_state": "running", "worker_heartbeat_at": fresh,
+                                              "worker_instance_id": "instance-a"}])
+        return httpx.Response(200, json=[{"process_name": "portal_a"}])
+
+    async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        assert await state.try_claim(client, "instance-a") is True
+        assert await state.try_claim(client, "instance-b") is False
+    assert seen == ["GET", "PATCH", "GET"]

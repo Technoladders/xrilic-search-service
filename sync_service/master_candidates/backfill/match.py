@@ -68,7 +68,8 @@ from typing import Any, Optional
 import httpx
 
 from ..config import SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
-from . import mapping
+from ..log_safety import safe_error
+from . import config, mapping
 from . import trgm
 from .config import SOURCE, LOCK_SHARD_COUNT, MERGE_RETRY_ATTEMPTS, MERGE_RETRY_BASE_DELAY_SEC
 
@@ -597,6 +598,53 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
     return patch
 
 
+# Move on every capture without the person having changed. raw_profile_by_source
+# holds capture bookkeeping (capture_count, stamps) that naukri_candidates owns.
+_FRESHNESS_FIELDS = ("data_freshness", "last_active_date", "last_seen_at")
+_BOOKKEEPING_FIELDS = (*_FRESHNESS_FIELDS, "raw_profile_by_source")
+
+
+# What a merge reads. resume_text is left out on purpose: it is the one large
+# column and is only ever replaced, never combined.
+_MERGE_SELECT = ",".join(sorted({
+    "id", "updated_at", "primary_source", "company", "sources", "skills", "may_also_know_skills",
+    "contact_availability", "available_emails", "available_phones", "preferred_locations",
+    "work_auth_countries", "has_full_profile", "profile_completeness", *_BOOKKEEPING_FIELDS,
+    *_M1_SCALAR_NEW_WINS, *_M2_SCALAR_OLD_WINS, *_M1_WHOLESALE_REPLACE_ARRAYS} - {"resume_text"}))
+
+
+def _same(old: Any, new: Any) -> bool:
+    """Equal as stored. When in doubt this returns False: the cost of a wrong
+    "changed" is one write, the cost of a wrong "unchanged" is lost data."""
+    if old == new:
+        return True
+    if old in (None, "", [], {}) and new in (None, "", [], {}):
+        return True
+    try:
+        return not isinstance(old, (bool, list, dict)) and not isinstance(new, (bool, list, dict)) \
+            and float(old) == float(new)
+    except (TypeError, ValueError):
+        return False
+
+
+def changed_fields(existing: dict, patch: dict) -> dict:
+    """The part of a merge patch that changes what is known about the person."""
+    return {k: v for k, v in patch.items()
+            if k not in _BOOKKEEPING_FIELDS and not _same(existing.get(k), v)}
+
+
+def freshness_patch(existing: dict, patch: dict) -> dict:
+    """Freshness columns to refresh for an unchanged person, or {} if they
+    were refreshed recently. A new last-active date always counts: recruiters
+    sort and filter on it."""
+    if patch.get("last_active_date") and not _same(existing.get("last_active_date"), patch["last_active_date"]):
+        return {k: patch[k] for k in _FRESHNESS_FIELDS}
+    old, new = _parse_dt(existing.get("data_freshness")), _parse_dt(patch.get("data_freshness"))
+    if new and (old is None or (new - old).total_seconds() >= config.FRESHNESS_MIN_HOURS * 3600):
+        return {k: patch[k] for k in _FRESHNESS_FIELDS}
+    return {}
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # candidate_identities / candidate_source_links / candidate_merge_queue writes
 # ─────────────────────────────────────────────────────────────────────────────
@@ -642,15 +690,19 @@ async def upsert_source_link(client: httpx.AsyncClient, source: str, source_row_
         },
         timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
-    if r.json():
-        return  # inserted fresh
-    r2 = await client.patch(
+    if not r.json():   # already linked
+        await touch_source_link(client, source, source_row_id, master_id)
+
+
+async def touch_source_link(client: httpx.AsyncClient, source: str, source_row_id: str, master_id: str) -> None:
+    """Mark an existing link as synced now."""
+    r = await client.patch(
         f"{SUPABASE_REST}/candidate_source_links",
         params={"source": f"eq.{source}", "source_row_id": f"eq.{source_row_id}"},
         headers=SB_HEADERS,
-        json={"master_candidate_id": master_id, "last_synced_at": now_iso},
+        json={"master_candidate_id": master_id, "last_synced_at": datetime.now(timezone.utc).isoformat()},
         timeout=HTTP_TIMEOUT_SUPABASE)
-    r2.raise_for_status()
+    r.raise_for_status()
 
 
 async def insert_merge_queue_row(client: httpx.AsyncClient, potential_dup_id: str, new_master_id: str,
@@ -688,19 +740,29 @@ async def insert_new_master(client: httpx.AsyncClient, payload: dict, source: st
     """Insert under an id derived from the source row. The link and
     identities are written by later, separate requests; if one of those
     fails, a retry finds no link and lands here again. With a random id that
-    created a second master for the same person; now it reuses the first."""
+    created a second master for the same person; now it reuses the first.
+
+    The insert is ignored when the master is already there, and the source
+    row may have gained data since that first attempt, so it must then be
+    merged: without this the retry reported success and dropped the change."""
     master_id = str(uuid_mod.uuid5(_MASTER_ID_NAMESPACE, f"{source}:{source_row_id}"))
     row = {**build_insert_row(payload, source), "id": master_id}
     r = await client.post(
-        f"{SUPABASE_REST}/master_candidates?on_conflict=id",
-        headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates,return=minimal"},
+        f"{SUPABASE_REST}/master_candidates?on_conflict=id&select=id",
+        headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates,return=representation"},
         json=row, timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
+    if not r.json():   # nothing inserted: left over from an earlier attempt
+        async with _acquire_all([_MASTER_LOCKS[_shard_for(master_id)]]):
+            await _merge_into_existing(client, master_id, payload, source)
     return master_id
 
 
-async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payload: dict, source: str) -> None:
-    """Optimistic-concurrency read-compute-write. An empty PATCH response
+async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payload: dict, source: str) -> str:
+    """Returns the outcome: "updated", "freshness" or "unchanged". In shadow
+    mode the full write still happens and the outcome is what "on" would do.
+
+    Optimistic-concurrency read-compute-write. An empty PATCH response
     (HTTP 200, not an error) signals a lost race against another writer --
     re-read, re-merge, re-patch. On exhaustion, raises (never silently
     drops the write); the source row is untouched, so a later retry of
@@ -710,7 +772,7 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
     for attempt in range(MERGE_RETRY_ATTEMPTS):
         r = await client.get(
             f"{SUPABASE_REST}/master_candidates",
-            params={"id": f"eq.{master_id}", "select": "*"},
+            params={"id": f"eq.{master_id}", "select": _MERGE_SELECT},
             headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
         r.raise_for_status()
         rows = r.json()
@@ -720,6 +782,18 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
         existing_auth = source_authority(existing.get("primary_source"))
         is_full_merge = (new_auth >= existing_auth) and has_full_profile
         patch = build_merge_patch(existing, payload, source, is_full_merge)
+        if _nullif(payload.get("resume_text")) is None:
+            patch.pop("resume_text", None)   # not read above, so never write back an empty one
+
+        outcome = "updated"
+        if config.SKIP_UNCHANGED in ("on", "shadow"):
+            changes = changed_fields(existing, patch)
+            fresh = {} if changes else freshness_patch(existing, patch)
+            outcome = "updated" if changes else "freshness" if fresh else "unchanged"
+            if config.SKIP_UNCHANGED == "on":
+                if outcome == "unchanged":
+                    return outcome
+                patch = {**changes, **{k: patch[k] for k in _BOOKKEEPING_FIELDS}} if changes else fresh
 
         params = {"id": f"eq.{master_id}"}
         captured_updated_at = existing.get("updated_at")
@@ -727,12 +801,12 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
             params["updated_at"] = f"eq.{captured_updated_at}"
 
         r2 = await client.patch(
-            f"{SUPABASE_REST}/master_candidates", params=params,
+            f"{SUPABASE_REST}/master_candidates", params={**params, "select": "id"},
             headers={**SB_HEADERS, "Prefer": "return=representation"},
             json=patch, timeout=HTTP_TIMEOUT_SUPABASE)
         r2.raise_for_status()
         if r2.json():
-            return
+            return outcome
         await asyncio.sleep(MERGE_RETRY_BASE_DELAY_SEC * (2 ** attempt) * (1 + random.uniform(-0.3, 0.3)))
     raise RuntimeError(f"optimistic_concurrency_exhausted: master_id={master_id}")
 
@@ -750,6 +824,7 @@ class RowResult:
     match_confidence: Optional[float] = None
     needs_review: bool = False
     error: Optional[str] = None
+    outcome: Optional[str] = None   # created | updated | freshness | unchanged
 
 
 async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: bool = False) -> RowResult:
@@ -769,7 +844,7 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
     try:
         payload = mapping.map_row(row)
     except Exception as e:
-        return RowResult(source_row_id=source_row_id, ok=False, error=f"map_row_failed: {str(e)[:300]}")
+        return RowResult(source_row_id=source_row_id, ok=False, error=f"map_row_failed: {type(e).__name__}")
 
     if not payload.get("portal_a_encrypted_username"):
         return RowResult(source_row_id=source_row_id, ok=False, error="missing_encrypted_username")
@@ -781,16 +856,17 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
         existing_link = await get_source_link(client, SOURCE, source_row_id)
         if existing_link and existing_link.get("master_candidate_id"):
             master_id = existing_link["master_candidate_id"]
+            outcome = None
             if not dry_run:
                 async with _acquire_all([_MASTER_LOCKS[_shard_for(master_id)]]):
-                    await _merge_into_existing(client, master_id, payload, SOURCE)
-                    await upsert_source_link(
-                        client, SOURCE, source_row_id, master_id,
-                        existing_link.get("match_method") or "new",
-                        existing_link.get("match_confidence") or 1.00)
+                    outcome = await _merge_into_existing(client, master_id, payload, SOURCE)
+                    # Both run even when nothing changed: last_synced_at says
+                    # the row was checked, and an earlier attempt may have
+                    # failed before the identities were written.
+                    await touch_source_link(client, SOURCE, source_row_id, master_id)
                     await upsert_identities(client, master_id, payload, SOURCE)
             return RowResult(
-                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id,
+                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id, outcome=outcome,
                 match_method=existing_link.get("match_method"),
                 match_confidence=existing_link.get("match_confidence"))
 
@@ -822,7 +898,7 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
                 if potential_dup_id:
                     await insert_merge_queue_row(client, potential_dup_id, new_id, match, payload, SOURCE)
                 return RowResult(
-                    source_row_id=source_row_id, ok=True, is_new=True, master_candidate_id=new_id,
+                    source_row_id=source_row_id, ok=True, is_new=True, master_candidate_id=new_id, outcome="created",
                     match_method=match.match_method, match_confidence=match.match_confidence,
                     needs_review=match.needs_review)
 
@@ -832,12 +908,12 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
                     source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id,
                     match_method=match.match_method, match_confidence=match.match_confidence)
             async with _acquire_all([_MASTER_LOCKS[_shard_for(master_id)]]):
-                await _merge_into_existing(client, master_id, payload, SOURCE)
+                outcome = await _merge_into_existing(client, master_id, payload, SOURCE)
                 await upsert_source_link(client, SOURCE, source_row_id, master_id,
                                           match.match_method, match.match_confidence)
                 await upsert_identities(client, master_id, payload, SOURCE)
             return RowResult(
-                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id,
+                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id, outcome=outcome,
                 match_method=match.match_method, match_confidence=match.match_confidence)
     except Exception as e:
-        return RowResult(source_row_id=source_row_id, ok=False, error=str(e)[:500])
+        return RowResult(source_row_id=source_row_id, ok=False, error=safe_error(e))

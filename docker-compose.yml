@@ -47,6 +47,14 @@ services:
       MC_BACKFILL_CONCURRENCY: "5"
       MC_BACKFILL_AUTO_RESUME: "true"
 
+      # Switches. Each is a hard off-switch for one kind of work; day to day,
+      # use the control rows in the database instead (no deploy needed).
+      MC_BACKFILL_ENABLED:          "true"    # backfill can be started at all
+      MC_BACKFILL_MAX_ROWS_PER_RUN: "1000"    # one Start stops itself here; 0 = no limit
+      MC_BACKFILL_MAX_CONCURRENCY:  "5"       # also caps the value stored in the database
+      MC_INDEX_CATCHUP_ENABLED:     "false"   # a backlog older than 24 h waits for approval
+      MC_SKIP_UNCHANGED:            "shadow"  # off | shadow (count only) | on
+
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
       interval: 30s

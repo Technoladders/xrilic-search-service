@@ -52,13 +52,18 @@ async def test_retry_after_a_failed_link_write_reuses_the_same_master():
     def handler(req: httpx.Request) -> httpx.Response:
         path = req.url.path
         if req.method == "GET":
-            return httpx.Response(200, json=[])
+            found = list(masters.values()) if path.endswith("/master_candidates") and "id" in req.url.params else []
+            return httpx.Response(200, json=found)
         body = json.loads(req.content)
+        if req.method == "PATCH":
+            masters[req.url.params["id"][3:]].update(body)
+            return httpx.Response(200, json=[{"id": req.url.params["id"][3:]}])
         if path.endswith("/master_candidates"):
             assert "ignore-duplicates" in req.headers["Prefer"]
             assert req.url.params["on_conflict"] == "id"
+            existed = body["id"] in masters
             masters.setdefault(body["id"], body)
-            return httpx.Response(201)
+            return httpx.Response(201, json=[] if existed else [{"id": body["id"]}])
         if path.endswith("/candidate_source_links"):
             if link_failures:
                 return httpx.Response(link_failures.pop())

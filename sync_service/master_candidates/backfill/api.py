@@ -29,7 +29,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from ..config import SB_HEADERS, SUPABASE_REST, SUPABASE_URL, HTTP_TIMEOUT_SUPABASE
-from . import worker, state
+from . import config, worker, state
 from .config import (
     DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, MAX_BATCH_SIZE, MAX_CONCURRENCY,
     DEFAULT_DRY_RUN_PAGES, MAX_DRY_RUN_PAGES, SOURCE,
@@ -63,7 +63,7 @@ async def require_global_superadmin(authorization: Optional[str] = Header(None))
             params={"user_id": f"eq.{user_id}", "select": "role_id,hr_roles(name)"},
             headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
     if role_r.status_code >= 400:
-        raise HTTPException(status_code=role_r.status_code, detail=role_r.text[:400])
+        raise HTTPException(status_code=502, detail="role check failed")
     rows = role_r.json()
     role_name = (rows[0].get("hr_roles") or {}).get("name") if rows else None
     if role_name != "global_superadmin":
@@ -90,8 +90,18 @@ async def backfill_start(request: Request, user_id: str = Depends(require_global
     batch_size = _clamp(body.get("batch_size"), DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE)
     concurrency = _clamp(body.get("concurrency"), DEFAULT_CONCURRENCY, MAX_CONCURRENCY)
 
+    max_rows = body.get("max_rows")
+    rows_per_minute = body.get("rows_per_minute")
+
     async with httpx.AsyncClient() as client:
-        result = await worker.start(client, batch_size=batch_size, concurrency=concurrency)
+        result = await worker.start(
+            client, batch_size=batch_size, concurrency=concurrency,
+            max_rows=None if max_rows is None else max(0, int(max_rows)),
+            rows_per_minute=None if rows_per_minute is None else max(0, int(rows_per_minute)))
+    if result.get("disabled"):
+        raise HTTPException(status_code=409, detail="backfill is switched off (MC_BACKFILL_ENABLED)")
+    if result.get("limits_unavailable"):
+        raise HTTPException(status_code=409, detail="row limits need migration CP05")
     if not result["ok"] and result.get("already_running"):
         raise HTTPException(status_code=409, detail="backfill already running")
     return result
@@ -140,6 +150,8 @@ async def backfill_retry_errors(request: Request, user_id: str = Depends(require
         body = await request.json()
     except Exception:
         pass
+    if not config.ENABLED:
+        raise HTTPException(status_code=409, detail="backfill is switched off (MC_BACKFILL_ENABLED)")
     limit = _clamp(body.get("limit"), 500, 1000)
 
     async with httpx.AsyncClient() as client:
@@ -236,7 +248,7 @@ async def _get_count(client: httpx.AsyncClient, table: str, params: dict[str, st
             timeout=STATS_COUNT_TIMEOUT_SEC)
         r.raise_for_status()
     except httpx.HTTPError as e:
-        logger.warning(f"[mc-backfill-stats] count failed for {table} {params}: {e!r}")
+        logger.warning(f"[mc-backfill-stats] count failed for {table}: {type(e).__name__}")
         return None
     content_range = r.headers.get("content-range", "")
     total = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
