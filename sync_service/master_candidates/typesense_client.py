@@ -10,6 +10,7 @@ from typing import Any
 
 import httpx
 
+from .log_safety import redact
 from .config import (
     TYPESENSE_BASE, TS_HEADERS, TS_COLLECTION, TS_SUGGESTIONS_COLLECTION,
     SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_TYPESENSE, HTTP_TIMEOUT_SUPABASE,
@@ -284,12 +285,17 @@ async def _import_docs(client: httpx.AsyncClient, collection: str, docs: list[di
         try:
             result = __import__("json").loads(lines[i])
         except (IndexError, ValueError):
-            failures.append({"id": doc_id, "error": "no_result_line"})
+            failures.append({"id": doc_id, "error": "no_result_line", "transient": True})
             continue
         if result.get("success"):
             ok += 1
         else:
-            failures.append({"id": doc_id, "error": f"{result.get('code')}: {str(result.get('error'))[:160]}"})
+            code = result.get("code")
+            # 4xx: this document is wrong and stays wrong. Anything else
+            # (out of memory, not ready, overloaded) can pass by itself.
+            transient = not (isinstance(code, int) and 400 <= code < 500 and code not in (408, 429))
+            failures.append({"id": doc_id, "error": redact(f"{code}: {str(result.get('error'))[:160]}"),
+                             "transient": transient})
     return ok, failures
 
 

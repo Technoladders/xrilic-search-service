@@ -55,6 +55,13 @@ DEFAULT_CONCURRENCY       = int(os.environ.get("MC_CONCURRENCY", "10"))
 # commits late can't fall behind the index cursor (see indexer.py).
 INDEX_SETTLE_SEC = int(os.environ.get("MC_INDEX_SETTLE_SEC", "30"))
 
+# A backlog whose oldest row is older than this is a historical catch-up, not
+# live indexing. It waits until an admin allows it (control row
+# 'index_catchup' = running) or MC_INDEX_CATCHUP_ENABLED=true, so a deploy
+# after a long outage cannot start a mass re-index by itself.
+INDEX_CATCHUP_ENABLED     = os.environ.get("MC_INDEX_CATCHUP_ENABLED", "false").lower() == "true"
+INDEX_CATCHUP_AFTER_HOURS = int(os.environ.get("MC_INDEX_CATCHUP_AFTER_HOURS", "24"))
+
 # ── Timeouts ───────────────────────────────────────────────────────────────
 HTTP_TIMEOUT_SUPABASE = 30.0
 HTTP_TIMEOUT_TYPESENSE = 20.0

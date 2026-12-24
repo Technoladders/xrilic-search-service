@@ -39,6 +39,7 @@ from master_candidates import (
     admin_api as mc_admin,
     ingest as mc_ingest,
     analytics_api as mc_analytics,
+    log_safety,
 )
 from master_candidates.backfill import api as mc_backfill_api
 from master_candidates.backfill import worker as mc_backfill_worker
@@ -77,6 +78,8 @@ async def lifespan(app: FastAPI):
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         force=True,
     )
+
+    log_safety.install()   # after basicConfig: it wraps the handlers just created
 
     logger.info("Starting xrilic-search-service...")
 
@@ -198,6 +201,7 @@ async def health():
             "enabled": mc_config.INDEX_ENABLED,
             "running": mc_index_task is not None and not mc_index_task.done(),
             "last_tick_age_sec": None if age is None else round(age),
+            "catchup_waiting_since": mc_indexer.catchup_held_since(),
         },
     }
 
