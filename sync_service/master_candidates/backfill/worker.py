@@ -327,6 +327,8 @@ async def run_backfill_loop() -> None:
 
                 cycle_errors = 0
                 seconds = time.monotonic() - page_started
+                logger.info(f"[mc-backfill] page done: rows={batch_attempted} new={batch_inserted} merged={batch_merged} "
+                            f"unchanged={batch_unchanged} ({config.SKIP_UNCHANGED}) errors={batch_errors} seconds={seconds:.1f}")
                 pause_reason = throttle.after_page(
                     seconds=seconds, rows=batch_attempted, errors=batch_errors,
                     settings=(ctrl.batch_size, ctrl.concurrency))
