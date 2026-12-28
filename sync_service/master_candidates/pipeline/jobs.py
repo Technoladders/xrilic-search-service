@@ -83,7 +83,7 @@ async def compare_with_index(client: httpx.AsyncClient, master_ids: list[str], *
 
 
 async def _sync(client: httpx.AsyncClient, ids: list[str], job: dict) -> list[dict]:
-    results = await sync_rows(client, [{"id": i} for i in ids], mode="backfill",
+    results = await sync_rows(client, [{"id": i} for i in ids], mode="backfill", method="pipeline_job",
                               concurrency=job["settings"]["concurrency"], dry_run=job["dry_run"])
     return [{**r, "outcome": {"freshness": "unchanged", "gone": "skipped"}.get(r["outcome"], r["outcome"])} for r in results]
 

@@ -22,6 +22,13 @@ SYNC_CONCURRENCY = _int("MC_SYNC_CONCURRENCY", 1)
 SYNC_ROWS_PER_MINUTE = _int("MC_SYNC_ROWS_PER_MINUTE", 120)
 SYNC_IDLE_SEC = _int("MC_SYNC_IDLE_SEC", 30)
 
+# People from before tracking began. The same worker does them, only when nobody newly captured waits, so the two
+# never work on one person at once. Hours, daily limit and speed are set in the database (page or SQL); these are caps.
+HISTORY_ENABLED = _flag("MC_HISTORY_ENABLED")
+HISTORY_BATCH = _int("MC_HISTORY_BATCH", 10)                # a new capture waits at most this long
+HISTORY_MAX_PER_DAY = _int("MC_HISTORY_MAX_PER_DAY", 15000)
+HISTORY_MAX_PER_MINUTE = _int("MC_HISTORY_MAX_PER_MINUTE", 120)
+
 # Jobs an admin starts from the Candidate Pipeline page.
 JOBS_ENABLED = _flag("MC_JOBS_ENABLED")
 JOBS_IDLE_SEC = _int("MC_JOBS_IDLE_SEC", 10)

@@ -179,6 +179,28 @@ async def _name(user_id: str) -> str | None:
     return " ".join(x for x in (rows[0]["first_name"], rows[0]["last_name"]) if x) if rows else None
 
 
+HOUR = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
+
+
+@router.post("/history-limits")
+async def history_limits(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+    """How many people from before tracking are done a day and a minute, and between which hours."""
+    b = await body_of(request)
+    day, minute, start, end = b.get("a_day"), b.get("a_minute"), b.get("from") or None, b.get("to") or None
+    if not (type(day) is int and 0 <= day <= config.HISTORY_MAX_PER_DAY):
+        raise HTTPException(422, f"People a day must be between 0 and {config.HISTORY_MAX_PER_DAY}.")
+    if not (type(minute) is int and 1 <= minute <= config.HISTORY_MAX_PER_MINUTE):
+        raise HTTPException(422, f"People a minute must be between 1 and {config.HISTORY_MAX_PER_MINUTE}.")
+    if (start is None) != (end is None) or start and not (HOUR.fullmatch(str(start)) and HOUR.fullmatch(str(end)) and start != end):
+        raise HTTPException(422, "Give both hours as HH:MM, or none for the whole day.")
+    ok = await call("pipeline_set_history", {"p_daily": day, "p_per_minute": minute, "p_from": start, "p_to": end,
+                                             "p_actor": user, "p_actor_name": await _name(user)})
+    clear_cache()
+    if not ok:
+        raise HTTPException(503, "The history switch is not installed yet.")
+    return {"ok": True}
+
+
 # ── Reading ────────────────────────────────────────────────────────────────
 @router.get("/overview")
 async def overview(day: str | None = None, _: str = Depends(viewer)) -> dict:
@@ -191,6 +213,8 @@ async def overview(day: str | None = None, _: str = Depends(viewer)) -> dict:
             "index": {"enabled": indexer.loop_age_sec() is not None, "age_sec": indexer.loop_age_sec(),
                       "catchup_waiting_since": indexer.catchup_held_since()},
             "sync": {"enabled": config.SYNC_ENABLED, "age_sec": sync.loop_age_sec()},
+            "sync_history": {"enabled": config.SYNC_ENABLED and config.HISTORY_ENABLED, "age_sec": sync.loop_age_sec(),
+                             "max_a_day": config.HISTORY_MAX_PER_DAY, "max_a_minute": config.HISTORY_MAX_PER_MINUTE},
             "jobs": {"enabled": config.JOBS_ENABLED, "age_sec": jobs.loop_age_sec()}}
         async with httpx.AsyncClient() as client:
             try:
@@ -492,7 +516,7 @@ async def retry(request: Request, user: str = Depends(require_global_superadmin)
 @router.post("/switch")
 async def switch(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
     b = await body_of(request)
-    if b.get("process") not in ("index", "index_catchup", "sync", "jobs") or not isinstance(b.get("on"), bool):
+    if b.get("process") not in ("index", "index_catchup", "sync", "sync_history", "jobs") or not isinstance(b.get("on"), bool):
         raise HTTPException(422, "unknown switch")
     ok = await call("pipeline_set_switch", {"p_process": b["process"], "p_on": b["on"], "p_actor": user, "p_actor_name": await _name(user)})
     clear_cache()
