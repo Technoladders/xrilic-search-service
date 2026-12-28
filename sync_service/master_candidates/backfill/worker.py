@@ -46,6 +46,7 @@ from .config import (
     DEFAULT_DRY_RUN_PAGES, AUTO_RESUME, CHECKPOINT_ROWS, CHECKPOINT_SECONDS,
 )
 from .throttle import Throttle, rate_limit_delay
+from .fresh import settle
 
 logger = logging.getLogger(__name__)
 
@@ -198,6 +199,17 @@ async def _wait(seconds: float) -> None:
             pass
 
 
+async def _settle(client: httpx.AsyncClient, written: list[tuple[dict, "match.RowResult"]]) -> None:
+    """Write again whoever was captured meanwhile, so an older copy is never the last one."""
+    if not written:
+        return
+    rows, before = [w[0] for w in written], [w[1] for w in written]
+    after = await settle(client, rows, before, SELECT_FIELDS)
+    bad = [a for b, a in zip(before, after) if b.ok and not a.ok]
+    if bad:
+        await failures.record(client, "master", [{"id": r.source_row_id, "error": r.error} for r in bad])
+
+
 async def run_backfill_loop() -> None:
     # TEMPORARY DIAGNOSTIC: unmistakable entry marker, logged before
     # anything else in this function (including the `global` binding),
@@ -257,6 +269,7 @@ async def run_backfill_loop() -> None:
                 last_row_id: Optional[str] = None
                 stopped_mid_page = False
                 rows_seen, rows_saved, saved_at = 0, 0, time.monotonic()
+                unsettled: list[tuple[dict, match.RowResult]] = []     # written, not yet compared with newer captures
 
                 for chunk in _chunked(page, ctrl.concurrency):
                     if _stop_event.is_set():
@@ -296,8 +309,11 @@ async def run_backfill_loop() -> None:
                     # Rows after the saved position are simply done again after a
                     # crash (that is safe), so not every row needs its own write.
                     rows_seen += len(chunk)
+                    unsettled += zip(chunk, results)
                     if (rows_seen - rows_saved >= CHECKPOINT_ROWS or rows_seen == len(page)
                             or time.monotonic() - saved_at >= CHECKPOINT_SECONDS or _stop_event.is_set()):
+                        await _settle(client, unsettled)
+                        unsettled = []
                         await state.advance_cursor(client, after_ts, after_id, batch_number,
                                                    instance_id=_INSTANCE_ID,
                                                    session_rows=session_rows if ctrl.has_limits else None)
@@ -322,6 +338,7 @@ async def run_backfill_loop() -> None:
                     last_source_row_id=last_row_id, status="completed")
 
                 if stopped_mid_page:
+                    await _settle(client, unsettled)
                     logger.info("[mc-backfill] pause/stop requested -- loop exiting")
                     return
 

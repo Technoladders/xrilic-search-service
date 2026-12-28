@@ -167,10 +167,12 @@ async def backfill_retry_errors(request: Request, user_id: str = Depends(require
         rows = r.json()
 
         from . import match  # local import to avoid a module-load cycle with worker
+        from .fresh import settle
         import asyncio as _asyncio
         results = []
         for chunk in worker._chunked(rows, DEFAULT_CONCURRENCY):
-            results.extend(await _asyncio.gather(*(match.ingest_backfill_row(client, row) for row in chunk)))
+            done = await _asyncio.gather(*(match.ingest_backfill_row(client, row) for row in chunk))
+            results.extend(await settle(client, chunk, list(done), worker.SELECT_FIELDS))
 
         inserted = sum(1 for r_ in results if r_.ok and r_.is_new)
         merged = sum(1 for r_ in results if r_.ok and not r_.is_new)

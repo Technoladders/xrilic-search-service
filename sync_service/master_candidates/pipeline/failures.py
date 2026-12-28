@@ -58,7 +58,7 @@ def categorize(error: str) -> str:
         return "timeout"
     if "23505" in e:
         return "duplicate_key"
-    if "optimistic_concurrency" in e:
+    if "optimistic_concurrency" in e or "source_changed" in e:
         return "concurrent_update"
     if "missing_encrypted_username" in e:
         return "missing_identifier"
