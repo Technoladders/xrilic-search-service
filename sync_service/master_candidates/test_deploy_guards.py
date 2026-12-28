@@ -25,14 +25,14 @@ def test_deploy_recreates_only_the_api_container():
 
 
 def test_deploy_sets_a_modest_backfill_concurrency():
-    assert 'echo "MC_BACKFILL_CONCURRENCY=5" >> .env' in DEPLOY
+    assert 'echo "MC_BACKFILL_CONCURRENCY=1" >> .env' in DEPLOY
 
 
 def test_compose_passes_the_same_settings_to_the_container():
     # compose hard-codes these, so the .env written by deploy.yml can't
     # override them: this file, not deploy.yml, decides what runs.
     compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
-    assert 'MC_BACKFILL_CONCURRENCY: "5"' in compose
+    assert 'MC_BACKFILL_CONCURRENCY: "1"' in compose
     assert 'MC_INGEST_ENABLED:     "false"' in compose
     assert 'echo "MC_INGEST_ENABLED=false" >> .env' in DEPLOY
 
@@ -56,4 +56,4 @@ def test_nothing_historical_starts_by_itself_after_a_deploy():
     assert settings["MC_INDEX_CATCHUP_ENABLED"] == "false"
     assert settings["MC_SYNC_ENABLED"] == settings["MC_JOBS_ENABLED"] == settings["MC_PIPELINE_NIGHTLY_ENABLED"] == "false"
     assert settings["MC_SKIP_UNCHANGED"] == "shadow"
-    assert int(settings["MC_BACKFILL_MAX_CONCURRENCY"]) <= 5 and 0 < int(settings["MC_BACKFILL_MAX_ROWS_PER_RUN"]) <= 1000
+    assert int(settings["MC_BACKFILL_MAX_CONCURRENCY"]) <= 2 and int(settings["MC_BACKFILL_MAX_BATCH_SIZE"]) <= 100 and 0 < int(settings["MC_BACKFILL_MAX_ROWS_PER_RUN"]) <= 1000

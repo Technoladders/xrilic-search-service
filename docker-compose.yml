@@ -43,22 +43,25 @@ services:
       # sync_service/master_candidates/backfill/). Auto-resume defaults on:
       # a running backfill must survive a container restart and keep going
       # until it finishes or a superadmin explicitly pauses/stops it.
-      MC_BACKFILL_BATCH_SIZE:  "500"
-      MC_BACKFILL_CONCURRENCY: "5"
+      MC_BACKFILL_BATCH_SIZE:  "50"      # sized for the 2 GB database (verified 2026-12-28)
+      MC_BACKFILL_CONCURRENCY: "1"
       MC_BACKFILL_AUTO_RESUME: "true"
 
       # Switches. Each is a hard off-switch for one kind of work; day to day,
       # use the control rows in the database instead (no deploy needed).
       MC_BACKFILL_ENABLED:          "true"    # backfill can be started at all
       MC_BACKFILL_MAX_ROWS_PER_RUN: "1000"    # one Start stops itself here; 0 = no limit
-      MC_BACKFILL_MAX_CONCURRENCY:  "5"       # also caps the value stored in the database
+      MC_BACKFILL_MAX_CONCURRENCY:  "2"       # also caps the 20 still stored in the database
+      MC_BACKFILL_MAX_BATCH_SIZE:   "100"     # also caps the 500 still stored in the database
       MC_INDEX_CATCHUP_ENABLED:     "false"   # a backlog older than 24 h waits for approval
       MC_SKIP_UNCHANGED:            "shadow"  # off | shadow (count only) | on
 
       # Candidate Pipeline page. Each also needs its switch on that page.
       MC_JOBS_ENABLED:              "false"   # admin jobs
+      MC_JOB_MAX_CONCURRENCY:       "2"       # sized for the 2 GB database
       MC_SYNC_ENABLED:              "false"   # continuous Naukri to master sync
       MC_PIPELINE_NIGHTLY_ENABLED:  "false"   # nightly count and clean-up
+      MC_PIPELINE_NIGHTLY_HOUR:     "5"       # India time; 03:00 to 04:35 is taken by two heavy database jobs
       MC_REINDEX_ENABLED:           "false"   # rewriting the whole search index; test runs work without it
       MC_TS_MEMORY_LIMIT_MB:        "6144"    # keep equal to the typesense memory limit below
 
