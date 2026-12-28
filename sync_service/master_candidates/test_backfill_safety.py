@@ -364,21 +364,95 @@ async def test_a_limited_backfill_never_leaves_older_data_over_a_newer_capture(m
     assert {m["full_name"]: m["title"] for m in db.t["master_candidates"]} == {"Person 1": "Developer", "Person 2": "Lead"}
 
 
+T0, T1, T2 = (f"2026-{m}-01T10:00:00+00:00" for m in ("03", "07", "11"))
+
+
+@pytest.fixture
+def newer_wins(monkeypatch):
+    monkeypatch.setattr(config, "SEARCH_UPDATES_MASTER", True)
+
+
+def seen(i, when, **kw):
+    """A person as the portal showed them at `when`."""
+    return person(i, **{"captured_at": T0, "search_batch_at": when, "updated_at": when, **kw})
+
+
 @pytest.mark.parametrize("switch, title", [(False, "Developer"), (True, "Lead")])
-async def test_a_newer_search_result_of_the_same_source(monkeypatch, switch, title):
+async def test_a_newer_search_result_replaces_the_job_only_when_switched_on(monkeypatch, switch, title):
     monkeypatch.setattr(config, "SEARCH_UPDATES_MASTER", switch)
     db = FakeDb([])
-    await db.ingest(person(1))
-    await db.ingest(person(1, curr_designation="Lead"))
-    await db.ingest(person(1, curr_designation=None, email=None))       # empty values never erase
+    await db.ingest(seen(1, T1, curr_organization="Old Co"))
+    before = dict(db.t["master_candidates"][0])
+    await db.ingest(seen(1, T2, curr_designation="Lead", curr_organization="New Co"))
+    await db.ingest(seen(1, T2, curr_designation=None, curr_organization="", email=None, key_skills_array=[]))   # empty never erases
     m = db.t["master_candidates"][0]
-    assert m["title"] == title and m["skills"]
-    m["primary_source"] = "contactout"                                  # a better source keeps its data either way
-    await db.ingest(person(1, curr_designation="Intern"))
-    assert m["title"] == title
-    m.update(primary_source="portal_a", has_full_profile=True)          # so does a full profile
-    await db.ingest(person(1, curr_designation="Intern"))
-    assert m["title"] == title
+    assert m["title"] == title and m["company_name"] == ("New Co" if switch else "Old Co")
+    assert m["skills"] == before["skills"] and m["available_emails"] == before["available_emails"]
+    if switch:      # the earlier job is kept, no longer as the current one
+        assert [(e["title"], e["company_name"], e["is_current"]) for e in m["experience"]] == [("Lead", "New Co", True), ("Developer", "Old Co", False)]
+
+
+async def test_a_better_source_keeps_its_job(newer_wins):
+    db = FakeDb([])
+    await db.ingest(seen(1, T1))
+    db.t["master_candidates"][0]["primary_source"] = "contactout"
+    await db.ingest(seen(1, T2, curr_designation="Lead"))
+    await db.ingest(seen(1, T2, curr_designation="Lead", **FULL))
+    assert db.t["master_candidates"][0]["title"] == "Developer"
+
+
+async def test_a_newer_search_result_does_not_downgrade_a_full_profile(newer_wins):
+    db = FakeDb([])
+    await db.ingest(seen(1, T1, localdb_profile_at=T1, **FULL))
+    before = dict(db.t["master_candidates"][0])
+    await db.ingest(seen(1, T2, curr_designation="Lead", historical_employment=None, phone=None))
+    m = db.t["master_candidates"][0]
+    assert m["title"] == "Lead" and m["has_full_profile"] is True
+    for f in ("experience", "education", "skills", "available_phones", "available_emails", "structured_skills"):
+        assert m[f] == before[f], f
+
+
+async def test_an_older_capture_never_replaces_a_newer_job(newer_wins):
+    db = FakeDb([])
+    await db.ingest(seen(1, T2, curr_designation="Lead"))
+    m = db.t["master_candidates"][0]
+    # the same person from an older record: updated_at is recent because a resume was attached later
+    await db.ingest(seen(1, T1, updated_at="2026-12-20T00:00:00+00:00"))
+    assert m["title"] == "Lead"
+    # an older FULL profile brings its history, not its old job
+    await db.ingest(seen(1, T1, localdb_profile_at=T1, **FULL))
+    assert m["title"] == "Lead" and m["has_full_profile"] is True and m["experience"]
+    # and it did not make the stored date older: the same record again changes nothing
+    await db.ingest(seen(1, T1, localdb_profile_at=T1, **FULL))
+    assert m["title"] == "Lead" and m["raw_profile_by_source"]["_employment"]["as_of"].startswith("2026-11-01")
+    # a newer full profile wins completely
+    await db.ingest(seen(1, T2, localdb_profile_at="2026-12-01T00:00:00+00:00", curr_designation="Head", **FULL))
+    assert m["title"] == "Head"
+
+
+async def test_older_never_wins_with_the_switch_off_either():
+    db = FakeDb([])
+    await db.ingest(seen(1, T2, localdb_profile_at=T2, curr_designation="Lead", **FULL))
+    await db.ingest(seen(1, T1, localdb_profile_at=T1, **FULL))
+    assert db.t["master_candidates"][0]["title"] == "Lead"
+
+
+@pytest.mark.parametrize("fresh, title", [(T0, "Lead"), (T2, "Developer")])
+async def test_another_source_without_capture_dates_is_compared_by_its_own_date(newer_wins, fresh, title):
+    db = FakeDb([])
+    await db.ingest(seen(1, T0))
+    db.t["master_candidates"][0].update(primary_source="talent_pool", data_freshness=fresh, raw_profile_by_source={"talent_pool": {}})
+    await db.ingest(seen(1, T1, curr_designation="Lead"))
+    assert db.t["master_candidates"][0]["title"] == title
+
+
+async def test_a_newer_job_counts_as_a_change_when_unchanged_people_are_skipped(monkeypatch, newer_wins):
+    monkeypatch.setattr(config, "SKIP_UNCHANGED", "on")
+    db = FakeDb([])
+    await db.ingest(seen(1, T1))
+    assert (await db.ingest(seen(1, T2, curr_designation="Lead"))).outcome == "updated"
+    assert db.t["master_candidates"][0]["title"] == "Lead"
+    assert (await db.ingest(seen(1, T2, curr_designation="Lead"))).outcome in ("unchanged", "freshness")
 
 
 async def test_a_person_changing_all_the_time_is_left_to_the_retry(monkeypatch):

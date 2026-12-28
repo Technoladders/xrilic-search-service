@@ -63,11 +63,11 @@ services:
       MC_HISTORY_ENABLED:           "false"   # people from before tracking, only when nothing new waits
       MC_HISTORY_MAX_PER_DAY:       "15000"   # upper limits; the values in use are set on the page
       MC_HISTORY_MAX_PER_MINUTE:    "120"
-      MC_SEARCH_UPDATES_MASTER:     "false"   # true: a newer search result replaces an older one in master
+      MC_SEARCH_UPDATES_MASTER:     "true"    # a newer search result updates job, company, pay; "false": only empty fields
       MC_PIPELINE_NIGHTLY_ENABLED:  "false"   # nightly count and clean-up
       MC_PIPELINE_NIGHTLY_HOUR:     "5"       # India time; 03:00 to 04:35 is taken by two heavy database jobs
       MC_REINDEX_ENABLED:           "false"   # rewriting the whole search index; test runs work without it
-      MC_TS_MEMORY_LIMIT_MB:        "6144"    # keep equal to the typesense memory limit below
+      MC_TS_MEMORY_LIMIT_MB:        "8192"    # keep equal to the typesense memory limit below
 
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]
@@ -96,7 +96,8 @@ services:
     volumes:
       - typesense-data:/data
     healthcheck:
-      test: ["CMD-SHELL", "echo > /dev/tcp/localhost/8108 && exit 0 || exit 1"]
+      # bash, not sh: /dev/tcp exists only there, so with sh this check always failed.
+      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8108 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"ok\":true' <&3"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -104,7 +105,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 6G
+          memory: 8G      # 5.5 of 6 GB were in use on 2026-12-28
 
 volumes:
   typesense-data:

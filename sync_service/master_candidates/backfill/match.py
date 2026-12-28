@@ -524,10 +524,63 @@ def array_append_if_absent(existing: Optional[list], value: str) -> list:
     return existing if value in existing else existing + [value]
 
 
-def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge: bool) -> dict:
+# What a person does now. Search results show these, so a newer one may replace them.
+_EMPLOYMENT_FIELDS = [
+    "title", "headline", "company_name", "company_domain", "company_industry", "company_size", "industry",
+    "job_function", "functional_area", "role", "seniority", "location", "current_location",
+    "total_experience_months", "total_experience_years", "experience_display",
+    "current_ctc_lacs", "expected_ctc_lacs", "current_ctc_display", "notice_period_display",
+]
+_CAPTURE_DATES = ("captured_at", "search_batch_at", "localdb_profile_at", "resdex_profile_at")
+_EMPLOYMENT_KEY = "_employment"     # inside raw_profile_by_source: {"as_of", "source"}
+
+
+def captured_when(raw: Optional[dict]) -> Optional[datetime]:
+    """When the portal last showed this person to us. Not updated_at: that also
+    moves when, for example, a resume is attached to an old record."""
+    return pg_greatest(*(_parse_dt((raw or {}).get(k)) for k in _CAPTURE_DATES))
+
+
+def employment_as_of(existing: dict, source: str) -> Optional[datetime]:
+    """How recent the title, company etc. in master are."""
+    raw = existing.get("raw_profile_by_source") or {}
+    known = pg_greatest(_parse_dt((raw.get(_EMPLOYMENT_KEY) or {}).get("as_of")), captured_when(raw.get(source)))
+    if known is None:       # written by another source, which keeps no capture date
+        known = _parse_dt(existing.get("data_freshness"))
+    return known
+
+
+def merge_mode(existing: dict, payload: dict, source: str) -> str:
+    """full        full profile: its values win (path M1)
+    full_older  full profile captured before what master holds: adds its history, replaces nothing newer
+    employment  newer search result: only the current job and what belongs to it
+    fill        only empty fields (path M2)"""
+    if source_authority(source) < source_authority(existing.get("primary_source")):
+        return "fill"
+    new, known = captured_when(payload.get("raw_metadata")), employment_as_of(existing, source)
+    older = new is not None and known is not None and new < known
+    if payload.get("has_full_profile"):
+        return "full_older" if older else "full"
+    if not config.SEARCH_UPDATES_MASTER or older:
+        return "fill"
+    if existing.get("has_full_profile") or existing.get("primary_source") != source:
+        return "employment" if new and known and new > known else "fill"    # must be provably newer
+    return "employment"
+
+
+def with_current_job(existing: Optional[list], incoming: Optional[list]) -> list:
+    """Search results know one job. Put a new one first and keep the earlier ones."""
+    existing = list(existing or [])
+    key = lambda e: tuple(str(e.get(k) or "").strip().lower() for k in ("title", "company_name")) if isinstance(e, dict) else None
+    new = [e for e in (incoming or []) if key(e) not in {key(x) for x in existing}]
+    if not new:
+        return existing
+    return new + [{**e, "is_current": False} if isinstance(e, dict) and e.get("is_current") else e for e in existing]
+
+
+def build_merge_patch(existing: dict, payload: dict, source: str, mode: str) -> dict:
     """Compute the PATCH body for merging `payload` into `existing` (the
-    just-fetched current master_candidates row). is_full_merge=True is
-    Path M1; False is Path M2."""
+    just-fetched current master_candidates row). See merge_mode()."""
     patch: dict[str, Any] = {}
 
     def new_wins(field: str) -> None:
@@ -546,7 +599,7 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
             new_v = _nullif(payload.get(field))
             patch[field] = caster(new_v) if (new_v is not None and caster) else new_v
 
-    if is_full_merge:
+    if mode == "full":
         for f in _M1_SCALAR_NEW_WINS:
             new_wins(f)
         incoming_company = payload.get("company") or {}
@@ -554,6 +607,25 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
         for f in _M1_WHOLESALE_REPLACE_ARRAYS:
             incoming = payload.get(f) or []
             patch[f] = incoming if incoming else existing.get(f)
+    elif mode == "full_older":
+        for f in _M1_SCALAR_NEW_WINS:
+            if f != "resume_text":          # not read, so it cannot be compared
+                old_wins(f)
+        patch["company"] = existing.get("company") or payload.get("company") or {}
+        for f in _M1_WHOLESALE_REPLACE_ARRAYS:
+            old, incoming = existing.get(f), payload.get(f) or []
+            patch[f] = old if old and (existing.get("has_full_profile") or not incoming) else incoming
+    elif mode == "employment":
+        for f in _M2_SCALAR_OLD_WINS:
+            old_wins(f)
+        for f in _EMPLOYMENT_FIELDS:
+            new_wins(f)
+        patch["company"] = payload.get("company") or existing.get("company")
+        if not existing.get("has_full_profile"):    # the history of a full profile stays as it is
+            patch["experience"] = with_current_job(existing.get("experience"), payload.get("experience"))
+            for f in _M1_WHOLESALE_REPLACE_ARRAYS:
+                if f != "experience":
+                    patch[f] = existing.get(f) or payload.get(f) or []
     else:
         for f in _M2_SCALAR_OLD_WINS:
             old_wins(f)
@@ -581,8 +653,18 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
         **(existing.get("raw_profile_by_source") or {}),
         source: payload.get("raw_metadata") or {},
     }
+    new, known = captured_when(payload.get("raw_metadata")), employment_as_of(existing, source)
+    if mode in ("full", "employment") and new:
+        patch["raw_profile_by_source"][_EMPLOYMENT_KEY] = {"as_of": new.isoformat(), "source": source}
+    elif known:
+        patch["raw_profile_by_source"][_EMPLOYMENT_KEY] = {
+            "source": existing.get("primary_source"),
+            **((existing.get("raw_profile_by_source") or {}).get(_EMPLOYMENT_KEY) or {}), "as_of": known.isoformat()}
 
-    if is_full_merge:
+    if mode == "employment":
+        patch["profile_completeness"] = pg_greatest(
+            _num(existing.get("profile_completeness")), _num(payload.get("profile_completeness")))
+    if mode in ("full", "full_older"):
         patch["work_auth_countries"] = text_array_union_if_incoming(
             existing.get("work_auth_countries"), payload.get("work_auth_countries"))
         new_auth = source_authority(source)
@@ -638,10 +720,10 @@ def freshness_patch(existing: dict, patch: dict) -> dict:
     were refreshed recently. A new last-active date always counts: recruiters
     sort and filter on it."""
     if patch.get("last_active_date") and not _same(existing.get("last_active_date"), patch["last_active_date"]):
-        return {k: patch[k] for k in _FRESHNESS_FIELDS}
+        return {k: patch[k] for k in _BOOKKEEPING_FIELDS}      # with the capture dates merge_mode compares
     old, new = _parse_dt(existing.get("data_freshness")), _parse_dt(patch.get("data_freshness"))
     if new and (old is None or (new - old).total_seconds() >= config.FRESHNESS_MIN_HOURS * 3600):
-        return {k: patch[k] for k in _FRESHNESS_FIELDS}
+        return {k: patch[k] for k in _BOOKKEEPING_FIELDS}
     return {}
 
 
@@ -767,8 +849,6 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
     re-read, re-merge, re-patch. On exhaustion, raises (never silently
     drops the write); the source row is untouched, so a later retry of
     this whole row is always safe."""
-    has_full_profile = bool(payload.get("has_full_profile"))
-    new_auth = source_authority(source)
     for attempt in range(MERGE_RETRY_ATTEMPTS):
         r = await client.get(
             f"{SUPABASE_REST}/master_candidates",
@@ -779,12 +859,7 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
         if not rows:
             raise RuntimeError(f"master_candidates row {master_id} vanished during merge")
         existing = rows[0]
-        existing_auth = source_authority(existing.get("primary_source"))
-        # Same source, both only from search results: the newer one may replace the older (off by default).
-        newer_search = (config.SEARCH_UPDATES_MASTER and existing.get("primary_source") == source
-                        and not existing.get("has_full_profile"))
-        is_full_merge = (new_auth >= existing_auth) and (has_full_profile or newer_search)
-        patch = build_merge_patch(existing, payload, source, is_full_merge)
+        patch = build_merge_patch(existing, payload, source, merge_mode(existing, payload, source))
         if _nullif(payload.get("resume_text")) is None:
             patch.pop("resume_text", None)   # not read above, so never write back an empty one
 
