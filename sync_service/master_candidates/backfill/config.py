@@ -34,6 +34,10 @@ DEFAULT_ROWS_PER_MINUTE = int(os.environ.get("MC_BACKFILL_ROWS_PER_MINUTE", "0")
 #   shadow - write anyway, but count what would have been skipped
 #   on     - send only changed columns, or nothing
 SKIP_UNCHANGED = os.environ.get("MC_SKIP_UNCHANGED", "shadow").lower()
+
+# Someone known only from search results is seen again with a new title or company. "false" keeps what master has and
+# only fills empty fields (as before); "true" takes the newer values. Never touches full profiles or better sources.
+SEARCH_UPDATES_MASTER = os.environ.get("MC_SEARCH_UPDATES_MASTER", "false").lower() == "true"
 # With "on": an unchanged person's freshness dates are still refreshed, at
 # most this often, because each refresh is a write and a re-index.
 FRESHNESS_MIN_HOURS = int(os.environ.get("MC_FRESHNESS_MIN_HOURS", "24"))

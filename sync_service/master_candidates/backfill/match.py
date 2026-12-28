@@ -780,7 +780,10 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
             raise RuntimeError(f"master_candidates row {master_id} vanished during merge")
         existing = rows[0]
         existing_auth = source_authority(existing.get("primary_source"))
-        is_full_merge = (new_auth >= existing_auth) and has_full_profile
+        # Same source, both only from search results: the newer one may replace the older (off by default).
+        newer_search = (config.SEARCH_UPDATES_MASTER and existing.get("primary_source") == source
+                        and not existing.get("has_full_profile"))
+        is_full_merge = (new_auth >= existing_auth) and (has_full_profile or newer_search)
         patch = build_merge_patch(existing, payload, source, is_full_merge)
         if _nullif(payload.get("resume_text")) is None:
             patch.pop("resume_text", None)   # not read above, so never write back an empty one

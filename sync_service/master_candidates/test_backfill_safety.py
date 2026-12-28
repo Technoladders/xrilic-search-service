@@ -65,7 +65,7 @@ class FakeDb:
         rows, p = self.t[table], req.url.params
         if req.method == "GET":
             found = [r for r in rows if self._match(r, p)]
-            if table == "naukri_candidates":
+            if table == "naukri_candidates" and "limit" in p:
                 key = (self.control["cursor_updated_at"], self.control["cursor_id"])
                 found = sorted((r for r in found if key[0] is None or (r["updated_at"], r["id"]) > key),
                                key=lambda r: (r["updated_at"], r["id"]))[:int(p["limit"])]
@@ -328,6 +328,87 @@ async def test_rows_captured_during_a_run_are_included_with_their_newest_data(mo
     await run_worker(monkeypatch, db)
     titles = {m["full_name"]: m["title"] for m in db.t["master_candidates"]}
     assert len(titles) == 5 and titles["Person 4"] == "Lead"
+
+
+FULL = {"has_full_profile": True}     # only a full profile replaces what master holds
+
+
+def captured_and_synced_meanwhile(db, real):
+    """Person 2 is captured again and synced by another worker after this one has read its page."""
+    done = []
+
+    async def ingest(client, row, **k):
+        if not done:
+            done.append(1)
+            new = db.t["naukri_candidates"][1]
+            new.update(curr_designation="Lead", updated_at="2026-12-22T00:00:00+00:00")
+            await real(client, dict(new))
+        return await real(client, row, **k)
+    return ingest
+
+
+async def test_a_job_never_leaves_older_data_over_a_newer_capture(monkeypatch):
+    from master_candidates.pipeline import sync
+    db = FakeDb([person(1, **FULL), person(2, **FULL)])
+    monkeypatch.setattr(match, "ingest_backfill_row", captured_and_synced_meanwhile(db, match.ingest_backfill_row))
+    async with db.client() as c:
+        out = await sync.sync_rows(c, [{"id": person(i)["id"]} for i in (1, 2)], mode="backfill")
+    assert [r["outcome"] for r in out][0] == "created" and all(r["outcome"] != "failed" for r in out)
+    assert {m["full_name"]: m["title"] for m in db.t["master_candidates"]} == {"Person 1": "Developer", "Person 2": "Lead"}
+
+
+async def test_a_limited_backfill_never_leaves_older_data_over_a_newer_capture(monkeypatch):
+    db = FakeDb([person(i, **FULL) for i in range(1, 4)], batch_size=2, max_rows=2)     # it stops before it meets person 2 again
+    monkeypatch.setattr(match, "ingest_backfill_row", captured_and_synced_meanwhile(db, match.ingest_backfill_row))
+    await run_worker(monkeypatch, db)
+    assert {m["full_name"]: m["title"] for m in db.t["master_candidates"]} == {"Person 1": "Developer", "Person 2": "Lead"}
+
+
+@pytest.mark.parametrize("switch, title", [(False, "Developer"), (True, "Lead")])
+async def test_a_newer_search_result_of_the_same_source(monkeypatch, switch, title):
+    monkeypatch.setattr(config, "SEARCH_UPDATES_MASTER", switch)
+    db = FakeDb([])
+    await db.ingest(person(1))
+    await db.ingest(person(1, curr_designation="Lead"))
+    await db.ingest(person(1, curr_designation=None, email=None))       # empty values never erase
+    m = db.t["master_candidates"][0]
+    assert m["title"] == title and m["skills"]
+    m["primary_source"] = "contactout"                                  # a better source keeps its data either way
+    await db.ingest(person(1, curr_designation="Intern"))
+    assert m["title"] == title
+    m.update(primary_source="portal_a", has_full_profile=True)          # so does a full profile
+    await db.ingest(person(1, curr_designation="Intern"))
+    assert m["title"] == title
+
+
+async def test_a_person_changing_all_the_time_is_left_to_the_retry(monkeypatch):
+    from master_candidates.pipeline import sync
+    db, real, n = FakeDb([person(1)]), match.ingest_backfill_row, []
+
+    async def ingest(client, row, **k):
+        n.append(1)
+        db.t["naukri_candidates"][0]["updated_at"] = f"2026-12-22T00:00:{len(n):02d}+00:00"
+        return await real(client, row, **k)
+    monkeypatch.setattr(match, "ingest_backfill_row", ingest)
+    async with db.client() as c:
+        out = await sync.sync_rows(c, [{"id": person(1)["id"]}], mode="live")
+    assert out[0]["outcome"] == "failed" and out[0]["error"] == "source_changed_repeatedly" and len(n) == 4
+    assert ("POST", "pipeline_record_failures") in db.calls
+
+
+async def test_a_failed_check_keeps_the_batch(monkeypatch):
+    from master_candidates.pipeline import sync
+    db = FakeDb([person(1)])
+    real = match.ingest_backfill_row
+
+    async def ingest(client, row, **k):
+        db.fail[("GET", "naukri_candidates")] = 1
+        return await real(client, row, **k)
+    monkeypatch.setattr(match, "ingest_backfill_row", ingest)
+    async with db.client() as c:
+        with pytest.raises(httpx.HTTPError):
+            await sync.sync_rows(c, [{"id": person(1)["id"]}], mode="live")
+    assert ("POST", "pipeline_sync_done") not in db.calls
 
 
 async def test_many_failures_pause_the_run_and_are_recorded_safely(monkeypatch):
