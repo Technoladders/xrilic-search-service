@@ -60,3 +60,10 @@ def test_nothing_historical_starts_by_itself_after_a_deploy():
     assert settings["MC_SYNC_ENABLED"] == settings["MC_JOBS_ENABLED"] == settings["MC_PIPELINE_NIGHTLY_ENABLED"] == "false"
     assert settings["MC_SKIP_UNCHANGED"] == "shadow"
     assert int(settings["MC_BACKFILL_MAX_CONCURRENCY"]) <= 2 and int(settings["MC_BACKFILL_MAX_BATCH_SIZE"]) <= 100 and 0 < int(settings["MC_BACKFILL_MAX_ROWS_PER_RUN"]) <= 1000
+
+
+def test_this_release_leaves_typesense_as_it_runs_in_production():
+    # Memory and health check change in their own later step, not with a code deploy.
+    typesense = (ROOT / "docker-compose.yml").read_text(encoding="utf-8").split("\n  typesense:\n", 1)[1]
+    assert "memory: 6G" in typesense
+    assert 'test: ["CMD-SHELL", "echo > /dev/tcp/localhost/8108 && exit 0 || exit 1"]' in typesense

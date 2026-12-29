@@ -100,8 +100,7 @@ services:
     volumes:
       - typesense-data:/data
     healthcheck:
-      # bash, not sh: /dev/tcp exists only there, so with sh this check always failed.
-      test: ["CMD", "bash", "-c", "exec 3<>/dev/tcp/127.0.0.1/8108 && printf 'GET /health HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q '\"ok\":true' <&3"]
+      test: ["CMD-SHELL", "echo > /dev/tcp/localhost/8108 && exit 0 || exit 1"]
       interval: 30s
       timeout: 10s
       retries: 5
@@ -109,7 +108,7 @@ services:
     deploy:
       resources:
         limits:
-          memory: 8G      # 5.5 of 6 GB were in use on 2026-12-28
+          memory: 6G
 
 volumes:
   typesense-data:
