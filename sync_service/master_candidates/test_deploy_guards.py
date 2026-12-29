@@ -66,4 +66,5 @@ def test_this_release_leaves_typesense_as_it_runs_in_production():
     # Memory and health check change in their own later step, not with a code deploy.
     typesense = (ROOT / "docker-compose.yml").read_text(encoding="utf-8").split("\n  typesense:\n", 1)[1]
     assert "memory: 6G" in typesense
+    assert "TYPESENSE_CORS_DOMAINS" not in typesense   # taken out on the server on 2026-11-16
     assert 'test: ["CMD-SHELL", "echo > /dev/tcp/localhost/8108 && exit 0 || exit 1"]' in typesense
