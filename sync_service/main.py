@@ -39,9 +39,14 @@ from master_candidates import (
     admin_api as mc_admin,
     ingest as mc_ingest,
     analytics_api as mc_analytics,
+    log_safety,
 )
 from master_candidates.backfill import api as mc_backfill_api
 from master_candidates.backfill import worker as mc_backfill_worker
+from master_candidates.pipeline import api as mc_pipeline_api
+from master_candidates.pipeline import config as mc_pipeline_config
+from master_candidates.pipeline import jobs as mc_pipeline_jobs
+from master_candidates.pipeline import sync as mc_pipeline_sync
 
 logger = logging.getLogger("sync_service")
 
@@ -56,11 +61,12 @@ POLL_INTERVAL_SEC   = int(os.environ.get("POLL_INTERVAL_SEC", "60"))
 
 indexer: CandidateIndexer = None
 poller:  SyncPoller       = None
+mc_index_task: asyncio.Task | None = None
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    global indexer, poller
+    global indexer, poller, mc_index_task
 
     # Re-applied here (not at module import time) with force=True: uvicorn
     # configures its own logging (defaulting to disable_existing_loggers)
@@ -76,6 +82,8 @@ async def lifespan(app: FastAPI):
         format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
         force=True,
     )
+
+    log_safety.install()   # after basicConfig: it wraps the handlers just created
 
     logger.info("Starting xrilic-search-service...")
 
@@ -115,16 +123,15 @@ async def lifespan(app: FastAPI):
     logger.info("[mc] schema fields NOT auto-migrated on boot — "
                 "trigger manually via POST /mc/admin/schema/ensure-fields")
 
-    mc_index_task = None
     mc_ingest_task = None
 
-    if mc_config.INDEX_ENABLED:
+    if mc_config.INDEX_ENABLED and not mc_pipeline_config.READ_ONLY:
         mc_index_task = asyncio.create_task(
             mc_indexer.run_index_loop()
         )
         logger.info("[mc] index loop started")
     else:
-        logger.info("[mc] index loop DISABLED via MC_INDEX_ENABLED=false")
+        logger.info("[mc] index loop DISABLED (MC_INDEX_ENABLED=false or MC_PIPELINE_READ_ONLY=true)")
         
     if mc_config.INGEST_ENABLED:
         mc_ingest_task = asyncio.create_task(
@@ -145,6 +152,13 @@ async def lifespan(app: FastAPI):
     # ------------------------------------------------------------------
     mc_backfill_worker.start_watchdog()
     logger.info("[mc-backfill] claim watchdog started")
+
+    # Candidate pipeline: off unless the environment AND the control row say so.
+    mc_pipeline_tasks = []
+    if mc_pipeline_config.SYNC_ENABLED and not mc_pipeline_config.READ_ONLY:
+        mc_pipeline_tasks.append(asyncio.create_task(mc_pipeline_sync.run_sync_loop()))
+    if mc_pipeline_config.JOBS_ENABLED and not mc_pipeline_config.READ_ONLY:
+        mc_pipeline_tasks.append(asyncio.create_task(mc_pipeline_jobs.run_jobs_loop()))
 
     # ------------------------------------------------------------------
 
@@ -167,6 +181,9 @@ async def lifespan(app: FastAPI):
 
     mc_backfill_worker.cancel_all()
 
+    for task in mc_pipeline_tasks:
+        task.cancel()
+
     logger.info("xrilic-search-service stopped.")
 
 
@@ -182,13 +199,26 @@ app.include_router(mc_search.router)
 app.include_router(mc_suggestions.router)
 app.include_router(mc_admin.router)
 app.include_router(mc_backfill_api.router)
+app.include_router(mc_pipeline_api.router)
 app.include_router(mc_analytics.router)
 
 
 @app.get("/health")
 async def health():
     ts_ok = await indexer.ping() if indexer else False
-    return {"status": "ok", "typesense": ts_ok}
+    age = mc_indexer.loop_age_sec()
+    # Always HTTP 200: this is the container healthcheck, and search keeps
+    # working when only indexing has stopped. Alert on mc_index.running.
+    return {
+        "status": "ok",
+        "typesense": ts_ok,
+        "mc_index": {
+            "enabled": mc_config.INDEX_ENABLED,
+            "running": mc_index_task is not None and not mc_index_task.done(),
+            "last_tick_age_sec": None if age is None else round(age),
+            "catchup_waiting_since": mc_indexer.catchup_held_since(),
+        },
+    }
 
 
 @app.post("/webhook/talent-pool")

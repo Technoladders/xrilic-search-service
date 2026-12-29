@@ -10,14 +10,20 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime, timezone
+import time
+from datetime import datetime, timedelta, timezone
 from typing import Any
 
 import httpx
 
-from .config import SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
+from .config import (
+    HTTP_TIMEOUT_SUPABASE, INDEX_CATCHUP_AFTER_HOURS, INDEX_CATCHUP_ENABLED, INDEX_SETTLE_SEC,
+    SB_HEADERS, SUPABASE_REST,
+)
+from .log_safety import safe_error
+from .pipeline import failures as failure_store
 from .state import RunLog, advance_cursor, heartbeat, read_control
-from .typesense_client import upsert_batch, delete_id
+from .typesense_client import delete_id, upsert_batch_detailed
 
 logger = logging.getLogger(__name__)
 
@@ -215,21 +221,44 @@ def transform_row(row: dict[str, Any]) -> dict[str, Any]:
         "current_ctc_display":     row.get("current_ctc_display"),
         "experience_display":      row.get("experience_display"),
         "notice_period_display":   row.get("notice_period_display"),
+
+        # Kept with the document but not part of the schema: which version of
+        # the master it shows, and when it was built (pipeline/documents.py).
+        "source_updated_at":       row.get("updated_at"),
+        "indexed_at":              datetime.now(timezone.utc).isoformat(),
     }
     return {k: v for k, v in doc.items() if v is not None}
 
 
 # ── Fetch page of rows updated after cursor ────────────────────────────────
 async def _fetch_updated_since(
-    client: httpx.AsyncClient, cursor: str | None, batch_size: int
+    client: httpx.AsyncClient,
+    after_ts: str | None,
+    after_id: str | None,
+    settled_before: str,
+    batch_size: int,
+    columns: str = SELECT_COLUMNS,
 ) -> list[dict]:
-    params = {
-        "select": SELECT_COLUMNS,
-        "order":  "updated_at.asc",
-        "limit":  str(batch_size),
-    }
-    if cursor:
-        params["updated_at"] = f"gt.{cursor}"
+    """One page ordered by (updated_at, id).
+
+    The id tie-break stops rows that share a timestamp from being skipped at
+    a page edge. `settled_before` leaves out rows written in the last few
+    seconds: updated_at is the START time of the writing transaction, so a
+    slower transaction can commit behind a cursor that already moved on.
+
+    `updated_at=gte` is redundant with the OR but gives Postgres an index
+    condition; see backfill/worker.py::fetch_page for the incident."""
+    params: list[tuple[str, str]] = [
+        ("select", columns),
+        ("order", "updated_at.asc,id.asc"),
+        ("limit", str(batch_size)),
+        ("updated_at", f"lte.{settled_before}"),
+    ]
+    if after_ts and after_id:
+        params.append(("updated_at", f"gte.{after_ts}"))
+        params.append(("or", f"(updated_at.gt.{after_ts},and(updated_at.eq.{after_ts},id.gt.{after_id}))"))
+    elif after_ts:
+        params.append(("updated_at", f"gt.{after_ts}"))
     r = await client.get(
         f"{SUPABASE_REST}/master_candidates",
         headers=SB_HEADERS, params=params, timeout=HTTP_TIMEOUT_SUPABASE,
@@ -238,10 +267,26 @@ async def _fetch_updated_since(
     return r.json()
 
 
-# ── Index a specific list of ids on demand (used by webhook) ──────────────
-async def index_ids(client: httpx.AsyncClient, ids: list[str]) -> tuple[int, list[str]]:
+def _build_docs(rows: list[dict]) -> tuple[list[dict], list[dict]]:
+    """Transform rows one at a time so a malformed row is reported instead of
+    blocking the cursor for everyone behind it. Only the exception type is
+    kept: its message can quote candidate data."""
+    docs, failures = [], []
+    for row in rows:
+        try:
+            docs.append(transform_row(row))
+        except Exception as e:
+            failures.append({"id": str(row.get("id")), "error": f"transform_failed: {type(e).__name__}",
+                             "transient": False})
+    return docs, failures
+
+
+# ── Index specific masters (admin routes, retries, jobs) ───────────────────
+async def index_ids_detailed(client: httpx.AsyncClient, ids: list[str]) -> tuple[list[str], list[dict], list[str]]:
+    """Returns (indexed ids, failures, ids that no longer exist in Postgres).
+    A document whose master is gone is removed from the index."""
     if not ids:
-        return 0, []
+        return [], [], []
     r = await client.get(
         f"{SUPABASE_REST}/master_candidates",
         headers=SB_HEADERS,
@@ -250,79 +295,224 @@ async def index_ids(client: httpx.AsyncClient, ids: list[str]) -> tuple[int, lis
     )
     r.raise_for_status()
     rows = r.json()
-    docs = [transform_row(row) for row in rows]
-    return await upsert_batch(client, docs)
+    docs, failures = _build_docs(rows)
+    _, rejected = await upsert_batch_detailed(client, docs)
+    failures += rejected
+    failed = {f["id"] for f in failures}
+    found = {str(row["id"]) for row in rows}
+    gone = [i for i in ids if i not in found]
+    for i in gone:
+        await delete_id(client, i)
+    return [i for i in ids if i in found and i not in failed], failures, gone
+
+
+async def index_ids(client: httpx.AsyncClient, ids: list[str]) -> tuple[int, list[str]]:
+    indexed, failures, _ = await index_ids_detailed(client, ids)
+    return len(indexed), [f"{f['id']}: {f['error']}" for f in failures]
 
 
 # ── Background loop ────────────────────────────────────────────────────────
-async def run_index_loop() -> None:
-    """
-    Polling loop with the exact cadence pattern from your existing poller.py:
-    read control, tick, sleep. Cursor and heartbeat live in Supabase so state
-    survives container restarts.
-    """
-    logger.info("[mc-index] starting index loop")
-    async with httpx.AsyncClient() as client:
-        while True:
-            try:
-                ctrl = await read_control(client, "index")
-                if not ctrl:
-                    logger.warning("[mc-index] no control row; sleeping 30s")
-                    await asyncio.sleep(30)
-                    continue
+PROCESS = "index"
+CATCHUP_PROCESS = "index_catchup"
+MAX_BATCHES_PER_CYCLE = 20
+ERROR_SLEEP_SEC = 15
+ERROR_MAX_SLEEP_SEC = 300
+HOLD_SLEEP_SEC = 300
+# A page the index cannot take is tried this often before its documents are
+# stored as failed work and the cursor moves on.
+PAGE_ATTEMPTS = 3
+RETRY_EVERY_SEC = 300
+RETRY_BATCH = 100
 
-                await heartbeat(client, "index")
+# Liveness of the loop itself, reported by /health. monotonic() so a clock
+# change on the host can't make a healthy loop look dead.
+_last_tick: float | None = None
+_next_retry_at = 0.0
+_page_attempts: tuple[Any, int] = (None, 0)   # (cursor, failed attempts there)
+_catchup_held_since: str | None = None        # oldest waiting row, while holding
 
-                if not ctrl.should_run:
-                    await asyncio.sleep(min(ctrl.poll_interval_sec, 30))
-                    continue
 
-                run = RunLog(client, "index")
+class PageHeld(Exception):
+    """The search index refused a page for a reason that may pass."""
+
+
+def loop_age_sec() -> float | None:
+    """Seconds since the loop last made progress; None if it never started."""
+    return None if _last_tick is None else time.monotonic() - _last_tick
+
+
+def catchup_held_since() -> str | None:
+    return _catchup_held_since
+
+
+def _mark_tick() -> None:
+    global _last_tick
+    _last_tick = time.monotonic()
+
+
+async def _hold_catchup(client: httpx.AsyncClient, oldest: str) -> bool:
+    """True if this backlog is historical and nobody allowed the catch-up."""
+    global _catchup_held_since
+    age = datetime.now(timezone.utc) - datetime.fromisoformat(oldest.replace("Z", "+00:00"))
+    if INDEX_CATCHUP_ENABLED or age < timedelta(hours=INDEX_CATCHUP_AFTER_HOURS):
+        _catchup_held_since = None
+        return False
+    allowed = await read_control(client, CATCHUP_PROCESS)
+    if allowed and allowed.should_run:
+        _catchup_held_since = None
+        return False
+    if _catchup_held_since is None:
+        logger.warning(f"[mc-index] backlog since {oldest} waits for approval (index_catchup)")
+    _catchup_held_since = oldest
+    return True
+
+
+async def _settle_page(client: httpx.AsyncClient, cursor: Any, sent: int, indexed: int, failures: list[dict]) -> None:
+    """Decide whether the cursor may pass this page. Raises PageHeld if not.
+
+    Everything rejected, or a temporary error, usually means the index is in
+    trouble and not the documents: repeat the page. After PAGE_ATTEMPTS the
+    failures are stored for a later retry, so one bad document can never
+    block the people behind it, and none is ever lost."""
+    global _page_attempts
+    if not failures:
+        _page_attempts = (None, 0)
+        return
+    in_trouble = any(f.get("transient") for f in failures) or (sent > 1 and indexed == 0)
+    tries = _page_attempts[1] + 1 if _page_attempts[0] == cursor else 1
+    if in_trouble and tries < PAGE_ATTEMPTS:
+        _page_attempts = (cursor, tries)
+        raise PageHeld(f"{len(failures)} of {sent} documents refused, attempt {tries}: {failures[0]['error']}")
+    await failure_store.record(client, "index", failures)   # raises if not stored: cursor stays
+    _page_attempts = (None, 0)
+
+
+async def _retry_failures(client: httpx.AsyncClient) -> None:
+    """Index documents whose retry time has come. Runs apart from the cursor."""
+    global _next_retry_at
+    if time.monotonic() < _next_retry_at:
+        return
+    _next_retry_at = time.monotonic() + RETRY_EVERY_SEC
+    ids = await failure_store.due(client, "index", RETRY_BATCH)
+    if not ids:
+        return
+    indexed, failures, gone = await index_ids_detailed(client, ids)
+    await failure_store.resolve(client, "index", indexed + gone)
+    await failure_store.record(client, "index", failures)
+    logger.info(f"[mc-index] retried {len(ids)}: indexed={len(indexed)} failed={len(failures)} gone={len(gone)}")
+
+
+async def _mark(client: httpx.AsyncClient, ids: list[str]) -> None:
+    from .pipeline.sync import mark      # here, because pipeline imports this module
+    await mark(client, "index", "index", ids, kind="master")
+
+
+async def _run_cycle(client: httpx.AsyncClient) -> float:
+    """One poll cycle. Returns how long to sleep before the next one."""
+    ctrl = await read_control(client, PROCESS)
+    if not ctrl:
+        logger.warning("[mc-index] no control row; sleeping 30s")
+        return 30
+
+    await heartbeat(client, PROCESS)
+    if not ctrl.should_run:
+        return min(ctrl.poll_interval_sec, 30)
+
+    cursor_ts = ctrl.cursor_updated_at
+    # The control table's generic second cursor column. For this process it
+    # holds the last indexed master_candidates.id.
+    cursor_id = ctrl.cursor_naukri_id
+
+    def settled() -> str:
+        return (datetime.now(timezone.utc) - timedelta(seconds=INDEX_SETTLE_SEC)).isoformat()
+
+    if _catchup_held_since:   # don't fetch whole pages just to look at their age
+        probe = await _fetch_updated_since(client, cursor_ts, cursor_id, settled(), 1, "id,updated_at")
+        if probe and await _hold_catchup(client, probe[0]["updated_at"]):
+            return HOLD_SLEEP_SEC
+
+    # A run is logged only once there is something to index: an idle loop
+    # used to add 1,440 empty rows a day.
+    run, started = RunLog(client, PROCESS), False
+    status, note = "ok", None
+    try:
+        for _ in range(MAX_BATCHES_PER_CYCLE):
+            _mark_tick()
+            rows = await _fetch_updated_since(client, cursor_ts, cursor_id, settled(), ctrl.batch_size)
+            if not rows:
+                break
+            if not started:
+                if await _hold_catchup(client, rows[0]["updated_at"]):
+                    return HOLD_SLEEP_SEC
+                started = True
                 await run.start(cursor_before=ctrl.cursor_updated_at)
 
-                cursor = ctrl.cursor_updated_at
-                did_work = False
-                hit_batch_cap = True
+            await _mark(client, [str(r["id"]) for r in rows])
+            docs, failures = _build_docs(rows)
+            indexed, rejected = await upsert_batch_detailed(client, docs)
+            failures += rejected
+            for f in failures:
+                logger.error(f"[mc-index] document failed master_id={f['id']} error={f['error']}")
+            run.bump(batches=1, processed=len(rows), indexed=indexed, errors=len(failures),
+                     first_error=f"{failures[0]['id']}: {failures[0]['error']}" if failures else None)
+            await _settle_page(client, (cursor_ts, cursor_id), len(rows), indexed, failures)
 
-                # Process up to N batches per cycle to keep loop responsive
-                for _ in range(20):
-                    rows = await _fetch_updated_since(client, cursor, ctrl.batch_size)
-                    if not rows:
-                        hit_batch_cap = False
-                        break
-                    docs = [transform_row(row) for row in rows]
-                    ok, errors = await upsert_batch(client, docs)
-                    run.bump(batches=1, processed=len(rows), indexed=ok,
-                             errors=len(errors),
-                             first_error=errors[0] if errors else None)
-                    cursor = rows[-1]["updated_at"]
-                    await advance_cursor(client, "index", cursor_updated_at=cursor)
-                    did_work = True
+            cursor_ts, cursor_id = rows[-1]["updated_at"], str(rows[-1]["id"])
+            await advance_cursor(client, PROCESS, cursor_updated_at=cursor_ts, cursor_naukri_id=cursor_id)
+            if len(rows) < ctrl.batch_size:
+                break
 
-                    # Mid-run pause check — respect UI toggle mid-cycle
-                    fresh = await read_control(client, "index")
-                    if not fresh or not fresh.should_run:
-                        await run.finish("paused_mid_run", cursor_after=cursor)
-                        hit_batch_cap = False
-                        did_work = False  # already finished
-                        break
+            # A full cycle can outlast the 2 minutes after which the status
+            # RPC calls a worker stale.
+            await heartbeat(client, PROCESS)
 
-                if did_work:
-                    note = (f"batch_cap after {run.batches} batches"
-                            if hit_batch_cap
-                            else f"processed={run.rows_processed} indexed={run.rows_indexed}")
-                    await run.finish("ok", cursor_after=cursor, note=note)
-                elif hit_batch_cap:
-                    # loop exited via break with did_work already False (rare)
-                    pass
-                else:
-                    await run.finish("ok", cursor_after=cursor, note="no_new_rows")
+            # Respect the UI toggle mid-cycle
+            fresh = await read_control(client, PROCESS)
+            if not fresh or not fresh.should_run:
+                status = "paused_mid_run"
+                break
+        else:
+            note = f"batch_cap after {run.batches} batches"
+        await _retry_failures(client)
+        if started:
+            await _mark(client, [])
+    except Exception as e:
+        # Otherwise the run row stays 'running' forever.
+        if started:
+            await _mark(client, [])
+            await run.finish("error", cursor_after=cursor_ts, note=f"stopped: {safe_error(e)}")
+        raise
 
+    if started:
+        try:   # only for the daily figures
+            await failure_store._rpc(client, "pipeline_ledger_add", {"p_stage": "index", "p_mode": "live", "p_method": "index_loop",
+                                     "p": {"rows": run.rows_processed, "changed": run.rows_indexed, "failed": run.errors_count}})
+        except Exception as e:
+            logger.info(f"[mc-index] daily figures not updated: {safe_error(e)}")
+        await run.finish(status, cursor_after=cursor_ts, note=note or
+                         f"processed={run.rows_processed} indexed={run.rows_indexed} failed={run.errors_count}")
+    return ctrl.poll_interval_sec
+
+
+async def run_index_loop() -> None:
+    """Poll forever. Cursor and heartbeat live in Supabase, so state survives
+    restarts. Every await that can fail sits inside the try: a single failed
+    control read outside it used to end this task for good while the API
+    stayed healthy."""
+    logger.info("[mc-index] starting index loop")
+    errors = 0
+    async with httpx.AsyncClient() as client:
+        while True:
+            _mark_tick()
+            try:
+                delay = await _run_cycle(client)
+                errors = 0
+            except PageHeld as e:
+                errors += 1
+                logger.warning(f"[mc-index] page held: {e}")
+                delay = min(ERROR_SLEEP_SEC * 2 ** (errors - 1), ERROR_MAX_SLEEP_SEC)
             except Exception as e:
-                logger.exception(f"[mc-index] loop error: {e}")
-                await asyncio.sleep(15)
-
-            # Sleep between cycles
-            ctrl = await read_control(client, "index")
-            interval = ctrl.poll_interval_sec if ctrl else 60
-            await asyncio.sleep(interval)
+                errors += 1
+                logger.exception(f"[mc-index] cycle failed: {type(e).__name__}")
+                delay = min(ERROR_SLEEP_SEC * 2 ** min(errors - 1, 8), ERROR_MAX_SLEEP_SEC)
+            await asyncio.sleep(delay)

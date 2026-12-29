@@ -28,6 +28,8 @@ TS_HEADERS = {
     "Content-Type":        "application/json",
 }
 TS_COLLECTION = os.environ.get("MC_COLLECTION_NAME", "master_candidates_v1")
+# Set once, when MC_COLLECTION_NAME becomes an alias: the collection it first points at.
+TS_ALIAS_FIRST_TARGET = os.environ.get("MC_ALIAS_FIRST_TARGET", "")
 
 # Dedicated suggestion/autocomplete collection — deliberately separate from
 # TS_COLLECTION so autocomplete never queries the 1M+ candidate collection at
@@ -50,6 +52,17 @@ INDEX_ENABLED  = os.environ.get("MC_INDEX_ENABLED",  "true").lower() == "true"
 DEFAULT_POLL_INTERVAL_SEC = int(os.environ.get("MC_POLL_INTERVAL_SEC", "60"))
 DEFAULT_BATCH_SIZE        = int(os.environ.get("MC_BATCH_SIZE", "500"))
 DEFAULT_CONCURRENCY       = int(os.environ.get("MC_CONCURRENCY", "10"))
+
+# Rows younger than this are left for the next cycle, so a transaction that
+# commits late can't fall behind the index cursor (see indexer.py).
+INDEX_SETTLE_SEC = int(os.environ.get("MC_INDEX_SETTLE_SEC", "30"))
+
+# A backlog whose oldest row is older than this is a historical catch-up, not
+# live indexing. It waits until an admin allows it (control row
+# 'index_catchup' = running) or MC_INDEX_CATCHUP_ENABLED=true, so a deploy
+# after a long outage cannot start a mass re-index by itself.
+INDEX_CATCHUP_ENABLED     = os.environ.get("MC_INDEX_CATCHUP_ENABLED", "false").lower() == "true"
+INDEX_CATCHUP_AFTER_HOURS = int(os.environ.get("MC_INDEX_CATCHUP_AFTER_HOURS", "24"))
 
 # ── Timeouts ───────────────────────────────────────────────────────────────
 HTTP_TIMEOUT_SUPABASE = 30.0

@@ -59,7 +59,7 @@ async def heartbeat(client: httpx.AsyncClient, process: str, note: str | None = 
         )
         r.raise_for_status()
     except Exception as e:
-        logger.warning(f"[{process}] heartbeat failed: {e}")
+        logger.warning(f"[{process}] heartbeat failed: {type(e).__name__}")
 
 
 async def advance_cursor(
@@ -119,7 +119,7 @@ class RunLog:
             )
             r.raise_for_status()
         except Exception as e:
-            logger.warning(f"[{self.process}] run-log start failed: {e}")
+            logger.warning(f"[{self.process}] run-log start failed: {type(e).__name__}")
 
     def bump(
         self, *,
@@ -162,4 +162,4 @@ class RunLog:
             )
             r.raise_for_status()
         except Exception as e:
-            logger.warning(f"[{self.process}] run-log finish failed: {e}")
+            logger.warning(f"[{self.process}] run-log finish failed: {type(e).__name__}")

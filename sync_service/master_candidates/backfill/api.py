@@ -29,7 +29,7 @@ import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from ..config import SB_HEADERS, SUPABASE_REST, SUPABASE_URL, HTTP_TIMEOUT_SUPABASE
-from . import worker, state
+from . import config, worker, state
 from .config import (
     DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, MAX_BATCH_SIZE, MAX_CONCURRENCY,
     DEFAULT_DRY_RUN_PAGES, MAX_DRY_RUN_PAGES, SOURCE,
@@ -63,7 +63,7 @@ async def require_global_superadmin(authorization: Optional[str] = Header(None))
             params={"user_id": f"eq.{user_id}", "select": "role_id,hr_roles(name)"},
             headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
     if role_r.status_code >= 400:
-        raise HTTPException(status_code=role_r.status_code, detail=role_r.text[:400])
+        raise HTTPException(status_code=502, detail="role check failed")
     rows = role_r.json()
     role_name = (rows[0].get("hr_roles") or {}).get("name") if rows else None
     if role_name != "global_superadmin":
@@ -90,8 +90,18 @@ async def backfill_start(request: Request, user_id: str = Depends(require_global
     batch_size = _clamp(body.get("batch_size"), DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE)
     concurrency = _clamp(body.get("concurrency"), DEFAULT_CONCURRENCY, MAX_CONCURRENCY)
 
+    max_rows = body.get("max_rows")
+    rows_per_minute = body.get("rows_per_minute")
+
     async with httpx.AsyncClient() as client:
-        result = await worker.start(client, batch_size=batch_size, concurrency=concurrency)
+        result = await worker.start(
+            client, batch_size=batch_size, concurrency=concurrency,
+            max_rows=None if max_rows is None else max(0, int(max_rows)),
+            rows_per_minute=None if rows_per_minute is None else max(0, int(rows_per_minute)))
+    if result.get("disabled"):
+        raise HTTPException(status_code=409, detail="backfill is switched off (MC_BACKFILL_ENABLED)")
+    if result.get("limits_unavailable"):
+        raise HTTPException(status_code=409, detail="row limits need migration CP05")
     if not result["ok"] and result.get("already_running"):
         raise HTTPException(status_code=409, detail="backfill already running")
     return result
@@ -140,6 +150,8 @@ async def backfill_retry_errors(request: Request, user_id: str = Depends(require
         body = await request.json()
     except Exception:
         pass
+    if not config.ENABLED:
+        raise HTTPException(status_code=409, detail="backfill is switched off (MC_BACKFILL_ENABLED)")
     limit = _clamp(body.get("limit"), 500, 1000)
 
     async with httpx.AsyncClient() as client:
@@ -155,10 +167,12 @@ async def backfill_retry_errors(request: Request, user_id: str = Depends(require
         rows = r.json()
 
         from . import match  # local import to avoid a module-load cycle with worker
+        from .fresh import settle
         import asyncio as _asyncio
         results = []
         for chunk in worker._chunked(rows, DEFAULT_CONCURRENCY):
-            results.extend(await _asyncio.gather(*(match.ingest_backfill_row(client, row) for row in chunk)))
+            done = await _asyncio.gather(*(match.ingest_backfill_row(client, row) for row in chunk))
+            results.extend(await settle(client, chunk, list(done), worker.SELECT_FIELDS))
 
         inserted = sum(1 for r_ in results if r_.ok and r_.is_new)
         merged = sum(1 for r_ in results if r_.ok and not r_.is_new)
@@ -236,7 +250,7 @@ async def _get_count(client: httpx.AsyncClient, table: str, params: dict[str, st
             timeout=STATS_COUNT_TIMEOUT_SEC)
         r.raise_for_status()
     except httpx.HTTPError as e:
-        logger.warning(f"[mc-backfill-stats] count failed for {table} {params}: {e!r}")
+        logger.warning(f"[mc-backfill-stats] count failed for {table}: {type(e).__name__}")
         return None
     content_range = r.headers.get("content-range", "")
     total = content_range.rsplit("/", 1)[-1] if "/" in content_range else ""
@@ -254,12 +268,17 @@ async def _get_count(client: httpx.AsyncClient, table: str, params: dict[str, st
 # requests share a single in-progress computation instead of each starting
 # their own. Counts stay exact; only their freshness is bounded.
 STATS_CACHE_TTL_SEC = float(os.getenv("MC_BACKFILL_STATS_CACHE_TTL_SEC", "600"))
+# While no backfill is running the counts barely move (only new Naukri rows
+# arrive), so an open page needs them far less often. The cache is also dropped
+# the moment the running/idle state flips, so a start or a finish shows fresh
+# counts immediately instead of after this long TTL.
+STATS_CACHE_IDLE_TTL_SEC = float(os.getenv("MC_BACKFILL_STATS_CACHE_IDLE_TTL_SEC", "3600"))
 # ?refresh=true (the page's manual Refresh) bypasses the TTL, but never more
 # often than this, so a repeatedly clicked button can't bring the load back.
 STATS_MIN_REFRESH_SEC = float(os.getenv("MC_BACKFILL_STATS_MIN_REFRESH_SEC", "60"))
 
 _stats_lock = asyncio.Lock()
-_stats_cache: dict[str, Any] = {"at": None, "data": None}
+_stats_cache: dict[str, Any] = {"at": None, "data": None, "running": None}
 
 
 def _monotonic() -> float:
@@ -269,12 +288,13 @@ def _monotonic() -> float:
 @router.get("/stats")
 async def backfill_stats(refresh: bool = False,
                          user_id: str = Depends(require_global_superadmin)) -> dict[str, Any]:
-    max_age = STATS_MIN_REFRESH_SEC if refresh else STATS_CACHE_TTL_SEC
-    cached = _fresh_stats(max_age)
+    running = worker.is_running()
+    max_age = STATS_MIN_REFRESH_SEC if refresh else _stats_ttl(running)
+    cached = _fresh_stats(max_age, running)
     if cached is not None:
         return cached
     async with _stats_lock:
-        cached = _fresh_stats(max_age)   # filled by a request we waited behind
+        cached = _fresh_stats(max_age, running)   # filled by a request we waited behind
         if cached is not None:
             return cached
         data = {**await _compute_stats(), "computed_at": time.time()}
@@ -283,16 +303,24 @@ async def backfill_stats(refresh: bool = False,
         if all(data[k] is not None for k in _STATS_COUNT_KEYS):
             _stats_cache["at"] = _monotonic()
             _stats_cache["data"] = data
+            _stats_cache["running"] = running
         return {**data, "cached": False}
+
+
+def _stats_ttl(running: bool) -> float:
+    # Never shorter than the running TTL, even if the env vars are set oddly.
+    return STATS_CACHE_TTL_SEC if running else max(STATS_CACHE_TTL_SEC, STATS_CACHE_IDLE_TTL_SEC)
 
 
 _STATS_COUNT_KEYS = ("total_source_rows", "total_ingested", "total_master_candidates",
                      "total_full_profile", "total_with_contact", "total_pending_merge_review")
 
 
-def _fresh_stats(max_age: float) -> Optional[dict[str, Any]]:
+def _fresh_stats(max_age: float, running: bool) -> Optional[dict[str, Any]]:
     at = _stats_cache["at"]
     if at is None or _monotonic() - at >= max_age:
+        return None
+    if _stats_cache.get("running") is not running:   # backfill started/finished since
         return None
     return {**_stats_cache["data"], "cached": True}
 

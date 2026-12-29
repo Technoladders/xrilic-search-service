@@ -257,6 +257,23 @@ def build_languages(row: dict[str, Any]) -> list[dict[str, Any]]:
 # and p_source_row_id (row["id"]) themselves, so the wrapper served no
 # purpose once there's no RPC call to address it to.
 # ─────────────────────────────────────────────────────────────────────────────
+def source_skills(row: dict[str, Any]) -> list[str]:
+    """Every skill the candidate states, from all three source columns.
+
+    key_skills_array alone is not enough: the merge RPC only sets it on
+    insert, so skills added by a later full-profile capture exist only in
+    key_skills_from_html and it_skills. may_also_know_skills is left out on
+    purpose: those are inferred by the portal, not stated by the candidate.
+    De-duplicated ignoring case; the first spelling wins."""
+    it_names = [s.get("skill") for s in (row.get("it_skills") or []) if isinstance(s, dict)]
+    out: dict[str, str] = {}
+    for raw in [*(row.get("key_skills_array") or []), *(row.get("key_skills_from_html") or []), *it_names]:
+        name = str(raw).strip() if raw else ""
+        if name:
+            out.setdefault(name.lower(), name)
+    return list(out.values())
+
+
 def map_row(row: dict[str, Any]) -> dict[str, Any]:
     now_iso = datetime.now(timezone.utc).isoformat()
     email = norm_email(row.get("email"))
@@ -269,7 +286,7 @@ def map_row(row: dict[str, Any]) -> dict[str, Any]:
     exp_months = row.get("exp_total_months") or 0
     exp_years = round((exp_months / 12) * 10) / 10 if exp_months else None
 
-    skills = [str(s) for s in (row.get("key_skills_array") or []) if s]
+    skills = source_skills(row)
     functional_area = row.get("functional_area")
 
     available_emails = ([{

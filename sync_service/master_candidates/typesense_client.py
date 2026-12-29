@@ -10,8 +10,9 @@ from typing import Any
 
 import httpx
 
+from .log_safety import redact
 from .config import (
-    TYPESENSE_BASE, TS_HEADERS, TS_COLLECTION, TS_SUGGESTIONS_COLLECTION,
+    TYPESENSE_BASE, TS_ALIAS_FIRST_TARGET, TS_HEADERS, TS_COLLECTION, TS_SUGGESTIONS_COLLECTION,
     SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_TYPESENSE, HTTP_TIMEOUT_SUPABASE,
 )
 
@@ -205,6 +206,17 @@ async def ensure_collection(client: httpx.AsyncClient) -> None:
         return
     if r.status_code != 404:
         r.raise_for_status()
+    if TS_ALIAS_FIRST_TARGET:
+        # MC_COLLECTION_NAME is meant to be an alias and does not exist yet. Creating a
+        # collection of that name would give recruiters an empty search, so point the alias
+        # at the collection in use until now, or fail.
+        r = await client.get(f"{TYPESENSE_BASE}/collections/{TS_ALIAS_FIRST_TARGET}", headers=TS_HEADERS, timeout=HTTP_TIMEOUT_TYPESENSE)
+        r.raise_for_status()
+        r = await client.put(f"{TYPESENSE_BASE}/aliases/{TS_COLLECTION}", headers=TS_HEADERS,
+                             json={"collection_name": TS_ALIAS_FIRST_TARGET}, timeout=HTTP_TIMEOUT_TYPESENSE)
+        r.raise_for_status()
+        logger.info(f"typesense: alias '{TS_COLLECTION}' now points at '{TS_ALIAS_FIRST_TARGET}'")
+        return
 
     logger.info(f"typesense: creating collection '{TS_COLLECTION}'")
     r = await client.post(
@@ -259,6 +271,14 @@ async def ensure_suggestions_collection(client: httpx.AsyncClient) -> None:
 
 
 async def _upsert_batch_to(client: httpx.AsyncClient, collection: str, docs: list[dict]) -> tuple[int, list[str]]:
+    ok, failures = await _import_docs(client, collection, docs)
+    return ok, [f"{f['id']}: {f['error']}" for f in failures]
+
+
+async def _import_docs(client: httpx.AsyncClient, collection: str, docs: list[dict]) -> tuple[int, list[dict]]:
+    """Import and pair each result line with its document (Typesense answers
+    in input order). A failed line also echoes the whole document, which can
+    hold contact details, so only the id, code and message are returned."""
     if not docs:
         return 0, []
     body = "\n".join([__import__("json").dumps(d) for d in docs])
@@ -269,17 +289,25 @@ async def _upsert_batch_to(client: httpx.AsyncClient, collection: str, docs: lis
         content=body, timeout=HTTP_TIMEOUT_TYPESENSE,
     )
     r.raise_for_status()
-    ok, errors = 0, []
-    for line in r.text.strip().split("\n"):
+    ok, failures = 0, []
+    lines = r.text.strip().split("\n")
+    for i, doc in enumerate(docs):
+        doc_id = str(doc.get("id"))
         try:
-            result = __import__("json").loads(line)
-            if result.get("success"):
-                ok += 1
-            else:
-                errors.append(str(result)[:200])
-        except Exception:
-            errors.append(line[:200])
-    return ok, errors
+            result = __import__("json").loads(lines[i])
+        except (IndexError, ValueError):
+            failures.append({"id": doc_id, "error": "no_result_line", "transient": True})
+            continue
+        if result.get("success"):
+            ok += 1
+        else:
+            code = result.get("code")
+            # 4xx: this document is wrong and stays wrong. Anything else
+            # (out of memory, not ready, overloaded) can pass by itself.
+            transient = not (isinstance(code, int) and 400 <= code < 500 and code not in (408, 429))
+            failures.append({"id": doc_id, "error": redact(f"{code}: {str(result.get('error'))[:160]}"),
+                             "transient": transient})
+    return ok, failures
 
 
 async def upsert_suggestions_batch(client: httpx.AsyncClient, docs: list[dict]) -> tuple[int, list[str]]:
@@ -291,6 +319,11 @@ async def upsert_suggestions_batch(client: httpx.AsyncClient, docs: list[dict]) 
 async def upsert_batch(client: httpx.AsyncClient, docs: list[dict]) -> tuple[int, list[str]]:
     """Upsert a batch of documents. Returns (success_count, error_messages)."""
     return await _upsert_batch_to(client, TS_COLLECTION, docs)
+
+
+async def upsert_batch_detailed(client: httpx.AsyncClient, docs: list[dict]) -> tuple[int, list[dict]]:
+    """Like upsert_batch(), but failures are {"id", "error"} dicts."""
+    return await _import_docs(client, TS_COLLECTION, docs)
 
 
 async def delete_id(client: httpx.AsyncClient, doc_id: str) -> None:

@@ -29,7 +29,11 @@ from typing import Any, Optional
 import httpx
 
 from ..config import SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
-from .config import SOURCE, DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, CLAIM_STALE_AFTER_SEC
+from ..log_safety import redact
+from .config import (
+    SOURCE, DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, MAX_BATCH_SIZE, MAX_CONCURRENCY,
+    DEFAULT_MAX_ROWS, DEFAULT_ROWS_PER_MINUTE, CLAIM_STALE_AFTER_SEC,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +54,10 @@ class BackfillControl:
     worker_instance_id: Optional[str]
     worker_heartbeat_at: Optional[str]
     session_started_at: Optional[str]
+    max_rows: int = 0            # 0 = no limit
+    rows_per_minute: int = 0     # 0 = no limit
+    session_rows: int = 0        # rows done since the last Start
+    has_limits: bool = False     # migration CP05 applied: limits survive a restart
 
     @property
     def should_run(self) -> bool:
@@ -65,11 +73,15 @@ def _row_to_control(row: dict[str, Any]) -> BackfillControl:
         cursor_updated_at=row.get("cursor_updated_at"),
         cursor_id=row.get("cursor_id"),
         last_batch_number=row.get("last_batch_number") or 0,
-        batch_size=row.get("batch_size") or DEFAULT_BATCH_SIZE,
-        concurrency=row.get("concurrency") or DEFAULT_CONCURRENCY,
+        batch_size=min(row.get("batch_size") or DEFAULT_BATCH_SIZE, MAX_BATCH_SIZE),
+        concurrency=min(row.get("concurrency") or DEFAULT_CONCURRENCY, MAX_CONCURRENCY),
         worker_instance_id=row.get("worker_instance_id"),
         worker_heartbeat_at=row.get("worker_heartbeat_at"),
         session_started_at=row.get("session_started_at"),
+        max_rows=DEFAULT_MAX_ROWS if row.get("max_rows") is None else row["max_rows"],
+        rows_per_minute=DEFAULT_ROWS_PER_MINUTE if row.get("rows_per_minute") is None else row["rows_per_minute"],
+        session_rows=row.get("session_rows") or 0,
+        has_limits="session_rows" in row,
     )
 
 
@@ -106,8 +118,10 @@ async def _patch_control(client: httpx.AsyncClient, fields: dict[str, Any]) -> N
 
 
 async def mark_running(client: httpx.AsyncClient, *, batch_size: Optional[int] = None,
-                        concurrency: Optional[int] = None, fresh_session: bool = False) -> None:
-    fields: dict[str, Any] = {"desired_state": "running", "last_error": None}
+                        concurrency: Optional[int] = None, fresh_session: bool = False,
+                        limits: Optional[dict[str, Any]] = None) -> None:
+    """`limits` (max_rows, rows_per_minute, session_rows) needs migration CP05."""
+    fields: dict[str, Any] = {"desired_state": "running", "last_error": None, **(limits or {})}
     if batch_size is not None:
         fields["batch_size"] = batch_size
     if concurrency is not None:
@@ -141,12 +155,19 @@ async def record_transient_error(client: httpx.AsyncClient, error: str) -> None:
     """Records a note WITHOUT changing desired_state -- transient errors
     (Supabase unreachable, a flaky HTTP call) must never halt an otherwise-
     running job. See worker.py's run_backfill_loop()."""
-    await _patch_control(client, {"last_error": f"transient: {error[:1900]}"})
+    await _patch_control(client, {"last_error": f"transient: {redact(error)[:1900]}"})
 
 
 async def advance_cursor(client: httpx.AsyncClient, cursor_updated_at: Optional[str],
-                          cursor_id: Optional[str], batch_number: Optional[int] = None) -> None:
+                          cursor_id: Optional[str], batch_number: Optional[int] = None,
+                          instance_id: Optional[str] = None,
+                          session_rows: Optional[int] = None) -> None:
+    """With instance_id the heartbeat goes along in the same write."""
     fields: dict[str, Any] = {"cursor_updated_at": cursor_updated_at, "cursor_id": cursor_id}
+    if instance_id is not None:
+        fields |= {"worker_instance_id": instance_id, "worker_heartbeat_at": datetime.now(timezone.utc).isoformat()}
+    if session_rows is not None:
+        fields["session_rows"] = session_rows
     if batch_number is not None:
         fields["last_batch_number"] = batch_number
     await _patch_control(client, fields)
@@ -205,7 +226,7 @@ async def try_claim(client: httpx.AsyncClient, instance_id: str) -> bool:
     response, i.e. still loses the race deterministically."""
     r = await client.get(
         f"{SUPABASE_REST}/master_candidates_backfill_control",
-        params={"process_name": f"eq.{PROCESS_NAME}", "select": "desired_state,worker_heartbeat_at"},
+        params={"process_name": f"eq.{PROCESS_NAME}", "select": "desired_state,worker_heartbeat_at,worker_instance_id"},
         headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
     rows = r.json()
@@ -221,7 +242,12 @@ async def try_claim(client: httpx.AsyncClient, instance_id: str) -> bool:
     current_heartbeat_raw = row.get("worker_heartbeat_at")
     current_heartbeat = _parse_iso(current_heartbeat_raw)
     now = datetime.now(timezone.utc)
-    is_eligible = current_heartbeat is None or (now - current_heartbeat) > timedelta(seconds=CLAIM_STALE_AFTER_SEC)
+    # Both callers only get here when this process has no running task, so its
+    # own fresh heartbeat is left over from the run that just ended. Without
+    # this, Start within two minutes of a pause appeared to do nothing.
+    is_own = row.get("worker_instance_id") == instance_id
+    is_eligible = is_own or current_heartbeat is None \
+        or (now - current_heartbeat) > timedelta(seconds=CLAIM_STALE_AFTER_SEC)
     logger.info(
         f"[mc-backfill] try_claim: desired_state=running, "
         f"current_heartbeat={current_heartbeat_raw!r}, age_sec="
@@ -261,10 +287,24 @@ async def start_batch_progress_row(client: httpx.AsyncClient, batch_number: int)
     return r.json()[0]["id"]
 
 
+async def read_db_pressure(client: httpx.AsyncClient) -> Optional[dict]:
+    """Current connections and waiting queries (migration CP05). None when it
+    cannot be read: the other pause rules still apply."""
+    try:
+        r = await client.post(f"{SUPABASE_REST}/rpc/pipeline_db_pressure", headers=SB_HEADERS,
+                              json={}, timeout=HTTP_TIMEOUT_SUPABASE)
+        r.raise_for_status()
+        return r.json()
+    except (httpx.HTTPError, ValueError) as e:
+        logger.warning(f"[mc-backfill] database pressure unavailable: {type(e).__name__}")
+        return None
+
+
 async def finish_batch_progress_row(
     client: httpx.AsyncClient, progress_id: str, *,
     rows_attempted: int, rows_inserted: int, rows_merged: int,
     errors_count: int, last_source_row_id: Optional[str], status: str = "completed",
+    rows_skipped: int = 0,
 ) -> None:
     r = await client.patch(
         f"{SUPABASE_REST}/master_candidates_backfill_progress",
@@ -272,7 +312,7 @@ async def finish_batch_progress_row(
         headers=SB_HEADERS,
         json={
             "rows_attempted": rows_attempted, "rows_inserted": rows_inserted,
-            "rows_merged": rows_merged, "rows_skipped": 0, "errors_count": errors_count,
+            "rows_merged": rows_merged, "rows_skipped": rows_skipped, "errors_count": errors_count,
             "last_source_row_id": last_source_row_id,
             "completed_at": datetime.now(timezone.utc).isoformat(),
             "status": status,
@@ -303,7 +343,7 @@ async def write_error_rows(client: httpx.AsyncClient, batch_id: Optional[str], e
     rows = [{
         "batch_id": batch_id, "source": SOURCE,
         "source_row_id": str(e["source_row_id"]),
-        "error_message": str(e.get("error") or "unknown_error")[:4000],
+        "error_message": redact(str(e.get("error") or "unknown_error"))[:4000],
         "error_context": None,
     } for e in errors if e.get("source_row_id")]
     if not rows:
@@ -324,30 +364,39 @@ async def get_recent_errors(client: httpx.AsyncClient, limit: int) -> list[dict]
 
 
 async def get_unretried_error_source_ids(client: httpx.AsyncClient, limit: int) -> list[str]:
-    """Distinct source_row_ids from recent errors that don't yet have a
-    candidate_source_links row -- the worklist for POST /retry-errors.
-    Over-fetches from the errors table since some candidates will already
-    be linked by the time this runs (fixed by a later normal pass)."""
+    """Distinct source_row_ids whose latest error has not been followed by a
+    successful sync -- the worklist for POST /retry-errors. A row is settled
+    only if its candidate_source_links.last_synced_at is later than the
+    error; merely having a link is not enough, because a failed UPDATE of an
+    already-linked candidate also has one and used to be skipped forever.
+    Over-fetches since some rows will have been fixed by a later pass."""
     r = await client.get(
         f"{SUPABASE_REST}/master_candidates_backfill_errors",
         params={"source": f"eq.{SOURCE}", "order": "occurred_at.desc",
-                "select": "source_row_id", "limit": str(min(limit * 3, 3000))},
+                "select": "source_row_id,occurred_at", "limit": str(min(limit * 3, 3000))},
         headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
-    candidate_ids = list(dict.fromkeys(row["source_row_id"] for row in r.json()))
+    # Newest first, so the first time a row appears is its latest error.
+    latest_error: dict[str, Optional[datetime]] = {}
+    for row in r.json():
+        latest_error.setdefault(row["source_row_id"], _parse_iso(row.get("occurred_at")))
+    candidate_ids = list(latest_error)
     if not candidate_ids:
         return []
 
-    linked: set[str] = set()
+    settled: set[str] = set()
     chunk_size = 200
     for i in range(0, len(candidate_ids), chunk_size):
         chunk = candidate_ids[i:i + chunk_size]
         r2 = await client.get(
             f"{SUPABASE_REST}/candidate_source_links",
             params={"source": f"eq.{SOURCE}", "source_row_id": f"in.({','.join(chunk)})",
-                    "select": "source_row_id"},
+                    "select": "source_row_id,last_synced_at"},
             headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
         r2.raise_for_status()
-        linked.update(row["source_row_id"] for row in r2.json())
+        for row in r2.json():
+            synced, failed = _parse_iso(row.get("last_synced_at")), latest_error[row["source_row_id"]]
+            if synced and failed and synced > failed:
+                settled.add(row["source_row_id"])
 
-    return [i for i in candidate_ids if i not in linked][:limit]
+    return [i for i in candidate_ids if i not in settled][:limit]

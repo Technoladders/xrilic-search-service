@@ -68,7 +68,8 @@ from typing import Any, Optional
 import httpx
 
 from ..config import SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
-from . import mapping
+from ..log_safety import safe_error
+from . import config, mapping
 from . import trgm
 from .config import SOURCE, LOCK_SHARD_COUNT, MERGE_RETRY_ATTEMPTS, MERGE_RETRY_BASE_DELAY_SEC
 
@@ -523,10 +524,63 @@ def array_append_if_absent(existing: Optional[list], value: str) -> list:
     return existing if value in existing else existing + [value]
 
 
-def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge: bool) -> dict:
+# What a person does now. Search results show these, so a newer one may replace them.
+_EMPLOYMENT_FIELDS = [
+    "title", "headline", "company_name", "company_domain", "company_industry", "company_size", "industry",
+    "job_function", "functional_area", "role", "seniority", "location", "current_location",
+    "total_experience_months", "total_experience_years", "experience_display",
+    "current_ctc_lacs", "expected_ctc_lacs", "current_ctc_display", "notice_period_display",
+]
+_CAPTURE_DATES = ("captured_at", "search_batch_at", "localdb_profile_at", "resdex_profile_at")
+_EMPLOYMENT_KEY = "_employment"     # inside raw_profile_by_source: {"as_of", "source"}
+
+
+def captured_when(raw: Optional[dict]) -> Optional[datetime]:
+    """When the portal last showed this person to us. Not updated_at: that also
+    moves when, for example, a resume is attached to an old record."""
+    return pg_greatest(*(_parse_dt((raw or {}).get(k)) for k in _CAPTURE_DATES))
+
+
+def employment_as_of(existing: dict, source: str) -> Optional[datetime]:
+    """How recent the title, company etc. in master are."""
+    raw = existing.get("raw_profile_by_source") or {}
+    known = pg_greatest(_parse_dt((raw.get(_EMPLOYMENT_KEY) or {}).get("as_of")), captured_when(raw.get(source)))
+    if known is None:       # written by another source, which keeps no capture date
+        known = _parse_dt(existing.get("data_freshness"))
+    return known
+
+
+def merge_mode(existing: dict, payload: dict, source: str) -> str:
+    """full        full profile: its values win (path M1)
+    full_older  full profile captured before what master holds: adds its history, replaces nothing newer
+    employment  newer search result: only the current job and what belongs to it
+    fill        only empty fields (path M2)"""
+    if source_authority(source) < source_authority(existing.get("primary_source")):
+        return "fill"
+    new, known = captured_when(payload.get("raw_metadata")), employment_as_of(existing, source)
+    older = new is not None and known is not None and new < known
+    if payload.get("has_full_profile"):
+        return "full_older" if older else "full"
+    if not config.SEARCH_UPDATES_MASTER or older:
+        return "fill"
+    if existing.get("has_full_profile") or existing.get("primary_source") != source:
+        return "employment" if new and known and new > known else "fill"    # must be provably newer
+    return "employment"
+
+
+def with_current_job(existing: Optional[list], incoming: Optional[list]) -> list:
+    """Search results know one job. Put a new one first and keep the earlier ones."""
+    existing = list(existing or [])
+    key = lambda e: tuple(str(e.get(k) or "").strip().lower() for k in ("title", "company_name")) if isinstance(e, dict) else None
+    new = [e for e in (incoming or []) if key(e) not in {key(x) for x in existing}]
+    if not new:
+        return existing
+    return new + [{**e, "is_current": False} if isinstance(e, dict) and e.get("is_current") else e for e in existing]
+
+
+def build_merge_patch(existing: dict, payload: dict, source: str, mode: str) -> dict:
     """Compute the PATCH body for merging `payload` into `existing` (the
-    just-fetched current master_candidates row). is_full_merge=True is
-    Path M1; False is Path M2."""
+    just-fetched current master_candidates row). See merge_mode()."""
     patch: dict[str, Any] = {}
 
     def new_wins(field: str) -> None:
@@ -545,7 +599,7 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
             new_v = _nullif(payload.get(field))
             patch[field] = caster(new_v) if (new_v is not None and caster) else new_v
 
-    if is_full_merge:
+    if mode == "full":
         for f in _M1_SCALAR_NEW_WINS:
             new_wins(f)
         incoming_company = payload.get("company") or {}
@@ -553,6 +607,25 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
         for f in _M1_WHOLESALE_REPLACE_ARRAYS:
             incoming = payload.get(f) or []
             patch[f] = incoming if incoming else existing.get(f)
+    elif mode == "full_older":
+        for f in _M1_SCALAR_NEW_WINS:
+            if f != "resume_text":          # not read, so it cannot be compared
+                old_wins(f)
+        patch["company"] = existing.get("company") or payload.get("company") or {}
+        for f in _M1_WHOLESALE_REPLACE_ARRAYS:
+            old, incoming = existing.get(f), payload.get(f) or []
+            patch[f] = old if old and (existing.get("has_full_profile") or not incoming) else incoming
+    elif mode == "employment":
+        for f in _M2_SCALAR_OLD_WINS:
+            old_wins(f)
+        for f in _EMPLOYMENT_FIELDS:
+            new_wins(f)
+        patch["company"] = payload.get("company") or existing.get("company")
+        if not existing.get("has_full_profile"):    # the history of a full profile stays as it is
+            patch["experience"] = with_current_job(existing.get("experience"), payload.get("experience"))
+            for f in _M1_WHOLESALE_REPLACE_ARRAYS:
+                if f != "experience":
+                    patch[f] = existing.get(f) or payload.get(f) or []
     else:
         for f in _M2_SCALAR_OLD_WINS:
             old_wins(f)
@@ -580,8 +653,18 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
         **(existing.get("raw_profile_by_source") or {}),
         source: payload.get("raw_metadata") or {},
     }
+    new, known = captured_when(payload.get("raw_metadata")), employment_as_of(existing, source)
+    if mode in ("full", "employment") and new:
+        patch["raw_profile_by_source"][_EMPLOYMENT_KEY] = {"as_of": new.isoformat(), "source": source}
+    elif known:
+        patch["raw_profile_by_source"][_EMPLOYMENT_KEY] = {
+            "source": existing.get("primary_source"),
+            **((existing.get("raw_profile_by_source") or {}).get(_EMPLOYMENT_KEY) or {}), "as_of": known.isoformat()}
 
-    if is_full_merge:
+    if mode == "employment":
+        patch["profile_completeness"] = pg_greatest(
+            _num(existing.get("profile_completeness")), _num(payload.get("profile_completeness")))
+    if mode in ("full", "full_older"):
         patch["work_auth_countries"] = text_array_union_if_incoming(
             existing.get("work_auth_countries"), payload.get("work_auth_countries"))
         new_auth = source_authority(source)
@@ -595,6 +678,53 @@ def build_merge_patch(existing: dict, payload: dict, source: str, is_full_merge:
 
     patch["last_seen_at"] = datetime.now(timezone.utc).isoformat()
     return patch
+
+
+# Move on every capture without the person having changed. raw_profile_by_source
+# holds capture bookkeeping (capture_count, stamps) that naukri_candidates owns.
+_FRESHNESS_FIELDS = ("data_freshness", "last_active_date", "last_seen_at")
+_BOOKKEEPING_FIELDS = (*_FRESHNESS_FIELDS, "raw_profile_by_source")
+
+
+# What a merge reads. resume_text is left out on purpose: it is the one large
+# column and is only ever replaced, never combined.
+_MERGE_SELECT = ",".join(sorted({
+    "id", "updated_at", "primary_source", "company", "sources", "skills", "may_also_know_skills",
+    "contact_availability", "available_emails", "available_phones", "preferred_locations",
+    "work_auth_countries", "has_full_profile", "profile_completeness", *_BOOKKEEPING_FIELDS,
+    *_M1_SCALAR_NEW_WINS, *_M2_SCALAR_OLD_WINS, *_M1_WHOLESALE_REPLACE_ARRAYS} - {"resume_text"}))
+
+
+def _same(old: Any, new: Any) -> bool:
+    """Equal as stored. When in doubt this returns False: the cost of a wrong
+    "changed" is one write, the cost of a wrong "unchanged" is lost data."""
+    if old == new:
+        return True
+    if old in (None, "", [], {}) and new in (None, "", [], {}):
+        return True
+    try:
+        return not isinstance(old, (bool, list, dict)) and not isinstance(new, (bool, list, dict)) \
+            and float(old) == float(new)
+    except (TypeError, ValueError):
+        return False
+
+
+def changed_fields(existing: dict, patch: dict) -> dict:
+    """The part of a merge patch that changes what is known about the person."""
+    return {k: v for k, v in patch.items()
+            if k not in _BOOKKEEPING_FIELDS and not _same(existing.get(k), v)}
+
+
+def freshness_patch(existing: dict, patch: dict) -> dict:
+    """Freshness columns to refresh for an unchanged person, or {} if they
+    were refreshed recently. A new last-active date always counts: recruiters
+    sort and filter on it."""
+    if patch.get("last_active_date") and not _same(existing.get("last_active_date"), patch["last_active_date"]):
+        return {k: patch[k] for k in _BOOKKEEPING_FIELDS}      # with the capture dates merge_mode compares
+    old, new = _parse_dt(existing.get("data_freshness")), _parse_dt(patch.get("data_freshness"))
+    if new and (old is None or (new - old).total_seconds() >= config.FRESHNESS_MIN_HOURS * 3600):
+        return {k: patch[k] for k in _BOOKKEEPING_FIELDS}
+    return {}
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -642,15 +772,19 @@ async def upsert_source_link(client: httpx.AsyncClient, source: str, source_row_
         },
         timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
-    if r.json():
-        return  # inserted fresh
-    r2 = await client.patch(
+    if not r.json():   # already linked
+        await touch_source_link(client, source, source_row_id, master_id)
+
+
+async def touch_source_link(client: httpx.AsyncClient, source: str, source_row_id: str, master_id: str) -> None:
+    """Mark an existing link as synced now."""
+    r = await client.patch(
         f"{SUPABASE_REST}/candidate_source_links",
         params={"source": f"eq.{source}", "source_row_id": f"eq.{source_row_id}"},
         headers=SB_HEADERS,
-        json={"master_candidate_id": master_id, "last_synced_at": now_iso},
+        json={"master_candidate_id": master_id, "last_synced_at": datetime.now(timezone.utc).isoformat()},
         timeout=HTTP_TIMEOUT_SUPABASE)
-    r2.raise_for_status()
+    r.raise_for_status()
 
 
 async def insert_merge_queue_row(client: httpx.AsyncClient, potential_dup_id: str, new_master_id: str,
@@ -680,37 +814,64 @@ async def insert_merge_queue_row(client: httpx.AsyncClient, potential_dup_id: st
     r.raise_for_status()
 
 
-async def insert_new_master(client: httpx.AsyncClient, payload: dict, source: str) -> str:
-    row = build_insert_row(payload, source)
+# Never change this value: retries rely on it producing the same ids.
+_MASTER_ID_NAMESPACE = uuid_mod.UUID("5f0c1c0e-7d5b-4b7e-9a55-2f6f0c8f3a11")
+
+
+async def insert_new_master(client: httpx.AsyncClient, payload: dict, source: str, source_row_id: str) -> str:
+    """Insert under an id derived from the source row. The link and
+    identities are written by later, separate requests; if one of those
+    fails, a retry finds no link and lands here again. With a random id that
+    created a second master for the same person; now it reuses the first.
+
+    The insert is ignored when the master is already there, and the source
+    row may have gained data since that first attempt, so it must then be
+    merged: without this the retry reported success and dropped the change."""
+    master_id = str(uuid_mod.uuid5(_MASTER_ID_NAMESPACE, f"{source}:{source_row_id}"))
+    row = {**build_insert_row(payload, source), "id": master_id}
     r = await client.post(
-        f"{SUPABASE_REST}/master_candidates",
-        headers={**SB_HEADERS, "Prefer": "return=representation"},
+        f"{SUPABASE_REST}/master_candidates?on_conflict=id&select=id",
+        headers={**SB_HEADERS, "Prefer": "resolution=ignore-duplicates,return=representation"},
         json=row, timeout=HTTP_TIMEOUT_SUPABASE)
     r.raise_for_status()
-    return r.json()[0]["id"]
+    if not r.json():   # nothing inserted: left over from an earlier attempt
+        async with _acquire_all([_MASTER_LOCKS[_shard_for(master_id)]]):
+            await _merge_into_existing(client, master_id, payload, source)
+    return master_id
 
 
-async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payload: dict, source: str) -> None:
-    """Optimistic-concurrency read-compute-write. An empty PATCH response
+async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payload: dict, source: str) -> str:
+    """Returns the outcome: "updated", "freshness" or "unchanged". In shadow
+    mode the full write still happens and the outcome is what "on" would do.
+
+    Optimistic-concurrency read-compute-write. An empty PATCH response
     (HTTP 200, not an error) signals a lost race against another writer --
     re-read, re-merge, re-patch. On exhaustion, raises (never silently
     drops the write); the source row is untouched, so a later retry of
     this whole row is always safe."""
-    has_full_profile = bool(payload.get("has_full_profile"))
-    new_auth = source_authority(source)
     for attempt in range(MERGE_RETRY_ATTEMPTS):
         r = await client.get(
             f"{SUPABASE_REST}/master_candidates",
-            params={"id": f"eq.{master_id}", "select": "*"},
+            params={"id": f"eq.{master_id}", "select": _MERGE_SELECT},
             headers=SB_HEADERS, timeout=HTTP_TIMEOUT_SUPABASE)
         r.raise_for_status()
         rows = r.json()
         if not rows:
             raise RuntimeError(f"master_candidates row {master_id} vanished during merge")
         existing = rows[0]
-        existing_auth = source_authority(existing.get("primary_source"))
-        is_full_merge = (new_auth >= existing_auth) and has_full_profile
-        patch = build_merge_patch(existing, payload, source, is_full_merge)
+        patch = build_merge_patch(existing, payload, source, merge_mode(existing, payload, source))
+        if _nullif(payload.get("resume_text")) is None:
+            patch.pop("resume_text", None)   # not read above, so never write back an empty one
+
+        outcome = "updated"
+        if config.SKIP_UNCHANGED in ("on", "shadow"):
+            changes = changed_fields(existing, patch)
+            fresh = {} if changes else freshness_patch(existing, patch)
+            outcome = "updated" if changes else "freshness" if fresh else "unchanged"
+            if config.SKIP_UNCHANGED == "on":
+                if outcome == "unchanged":
+                    return outcome
+                patch = {**changes, **{k: patch[k] for k in _BOOKKEEPING_FIELDS}} if changes else fresh
 
         params = {"id": f"eq.{master_id}"}
         captured_updated_at = existing.get("updated_at")
@@ -718,12 +879,12 @@ async def _merge_into_existing(client: httpx.AsyncClient, master_id: str, payloa
             params["updated_at"] = f"eq.{captured_updated_at}"
 
         r2 = await client.patch(
-            f"{SUPABASE_REST}/master_candidates", params=params,
+            f"{SUPABASE_REST}/master_candidates", params={**params, "select": "id"},
             headers={**SB_HEADERS, "Prefer": "return=representation"},
             json=patch, timeout=HTTP_TIMEOUT_SUPABASE)
         r2.raise_for_status()
         if r2.json():
-            return
+            return outcome
         await asyncio.sleep(MERGE_RETRY_BASE_DELAY_SEC * (2 ** attempt) * (1 + random.uniform(-0.3, 0.3)))
     raise RuntimeError(f"optimistic_concurrency_exhausted: master_id={master_id}")
 
@@ -741,6 +902,7 @@ class RowResult:
     match_confidence: Optional[float] = None
     needs_review: bool = False
     error: Optional[str] = None
+    outcome: Optional[str] = None   # created | updated | freshness | unchanged
 
 
 async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: bool = False) -> RowResult:
@@ -760,7 +922,7 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
     try:
         payload = mapping.map_row(row)
     except Exception as e:
-        return RowResult(source_row_id=source_row_id, ok=False, error=f"map_row_failed: {str(e)[:300]}")
+        return RowResult(source_row_id=source_row_id, ok=False, error=f"map_row_failed: {type(e).__name__}")
 
     if not payload.get("portal_a_encrypted_username"):
         return RowResult(source_row_id=source_row_id, ok=False, error="missing_encrypted_username")
@@ -772,16 +934,17 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
         existing_link = await get_source_link(client, SOURCE, source_row_id)
         if existing_link and existing_link.get("master_candidate_id"):
             master_id = existing_link["master_candidate_id"]
+            outcome = None
             if not dry_run:
                 async with _acquire_all([_MASTER_LOCKS[_shard_for(master_id)]]):
-                    await _merge_into_existing(client, master_id, payload, SOURCE)
-                    await upsert_source_link(
-                        client, SOURCE, source_row_id, master_id,
-                        existing_link.get("match_method") or "new",
-                        existing_link.get("match_confidence") or 1.00)
+                    outcome = await _merge_into_existing(client, master_id, payload, SOURCE)
+                    # Both run even when nothing changed: last_synced_at says
+                    # the row was checked, and an earlier attempt may have
+                    # failed before the identities were written.
+                    await touch_source_link(client, SOURCE, source_row_id, master_id)
                     await upsert_identities(client, master_id, payload, SOURCE)
             return RowResult(
-                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id,
+                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id, outcome=outcome,
                 match_method=existing_link.get("match_method"),
                 match_confidence=existing_link.get("match_confidence"))
 
@@ -806,14 +969,14 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
                         source_row_id=source_row_id, ok=True, is_new=True, master_candidate_id=None,
                         match_method=match.match_method, match_confidence=match.match_confidence,
                         needs_review=match.needs_review)
-                new_id = await insert_new_master(client, payload, SOURCE)
+                new_id = await insert_new_master(client, payload, SOURCE, source_row_id)
                 await upsert_source_link(client, SOURCE, source_row_id, new_id,
                                           match.match_method, match.match_confidence)
                 await upsert_identities(client, new_id, payload, SOURCE)
                 if potential_dup_id:
                     await insert_merge_queue_row(client, potential_dup_id, new_id, match, payload, SOURCE)
                 return RowResult(
-                    source_row_id=source_row_id, ok=True, is_new=True, master_candidate_id=new_id,
+                    source_row_id=source_row_id, ok=True, is_new=True, master_candidate_id=new_id, outcome="created",
                     match_method=match.match_method, match_confidence=match.match_confidence,
                     needs_review=match.needs_review)
 
@@ -823,12 +986,12 @@ async def ingest_backfill_row(client: httpx.AsyncClient, row: dict, *, dry_run: 
                     source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id,
                     match_method=match.match_method, match_confidence=match.match_confidence)
             async with _acquire_all([_MASTER_LOCKS[_shard_for(master_id)]]):
-                await _merge_into_existing(client, master_id, payload, SOURCE)
+                outcome = await _merge_into_existing(client, master_id, payload, SOURCE)
                 await upsert_source_link(client, SOURCE, source_row_id, master_id,
                                           match.match_method, match.match_confidence)
                 await upsert_identities(client, master_id, payload, SOURCE)
             return RowResult(
-                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id,
+                source_row_id=source_row_id, ok=True, is_new=False, master_candidate_id=master_id, outcome=outcome,
                 match_method=match.match_method, match_confidence=match.match_confidence)
     except Exception as e:
-        return RowResult(source_row_id=source_row_id, ok=False, error=str(e)[:500])
+        return RowResult(source_row_id=source_row_id, ok=False, error=safe_error(e))

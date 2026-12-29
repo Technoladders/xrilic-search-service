@@ -11,7 +11,7 @@ POST /mc/webhook/master-changed     — optional realtime hook if you add a DB t
 
 Auth model matches your existing main.py:
   - /webhook/... require X-Webhook-Secret header
-  - /admin/... require Authorization: Bearer <supabase JWT>, then RPC-side superadmin gate
+  - /admin/... require a global_superadmin JWT, checked here before anything runs
 """
 
 import logging
@@ -20,6 +20,7 @@ from typing import Any
 import httpx
 from fastapi import APIRouter, BackgroundTasks, Depends, Header, HTTPException, Request
 
+from .backfill.api import require_global_superadmin
 from .config import (
     SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE, WEBHOOK_SECRET,
 )
@@ -38,12 +39,14 @@ def require_webhook(x_webhook_secret: str | None = Header(None)) -> None:
         raise HTTPException(status_code=401, detail="invalid webhook secret")
 
 
-def require_admin(authorization: str | None = Header(None)) -> str:
-    """Extracts the Supabase JWT. Enforcement happens on the RPC we call
-    (SECURITY DEFINER checks global_superadmin). Same shape as existing main.py."""
-    if not authorization or not authorization.startswith("Bearer "):
-        raise HTTPException(status_code=401, detail="missing bearer token")
-    return authorization[len("Bearer "):]
+async def require_admin(
+    authorization: str | None = Header(None),
+    _user_id: str = Depends(require_global_superadmin),
+) -> str:
+    """Verifies the caller is a global_superadmin, then returns their JWT for
+    the routes that forward it to an RPC. This used to check only for a
+    "Bearer " prefix, so routes that call no RPC accepted any string."""
+    return (authorization or "")[len("Bearer "):]
 
 
 # ── Admin: read dashboard status ───────────────────────────────────────────

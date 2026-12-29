@@ -79,7 +79,7 @@ jobs:
             echo "ADMIN_SECRET=${{ secrets.SEARCH_ADMIN_SECRET }}" >> .env
 
             # Master Candidates
-            echo "MC_INGEST_ENABLED=true" >> .env
+            echo "MC_INGEST_ENABLED=false" >> .env
             echo "MC_INDEX_ENABLED=true" >> .env
             echo "MC_POLL_INTERVAL_SEC=60" >> .env
             echo "MC_BATCH_SIZE=500" >> .env
@@ -87,11 +87,15 @@ jobs:
 
             # Master Candidates -- portal_a backfill (separate module)
             echo "MC_BACKFILL_BATCH_SIZE=500" >> .env
-            echo "MC_BACKFILL_CONCURRENCY=20" >> .env
+            # 20 parallel merges saturated the production database's disk and
+            # memory (stalls, swap); 5 is enough for the incremental runs.
+            echo "MC_BACKFILL_CONCURRENCY=1" >> .env
             echo "MC_BACKFILL_AUTO_RESUME=true" >> .env
 
-            echo "→ Restarting containers..."
-            docker compose up -d --force-recreate --remove-orphans
+            # API only: recreating typesense means a 20-40 min reload of the
+            # ~2M-doc index, so it is never touched by a code deploy.
+            echo "→ Recreating xrilic-search-service (typesense left running)..."
+            docker compose up -d --no-deps --force-recreate xrilic-search-service
 
             echo "→ Pruning old images..."
             docker image prune -f

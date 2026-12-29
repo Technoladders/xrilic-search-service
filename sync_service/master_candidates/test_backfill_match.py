@@ -157,20 +157,20 @@ def _incoming_payload(**overrides):
 
 
 def test_m1_scalar_new_wins():
-    patch = match.build_merge_patch(_existing_row(), _incoming_payload(), "portal_a", is_full_merge=True)
+    patch = match.build_merge_patch(_existing_row(), _incoming_payload(), "portal_a", mode="full")
     assert patch["full_name"] == "New Name"
     assert patch["title"] == "New Title"
 
 
 def test_m1_wholesale_replaces_rich_arrays_when_incoming_non_empty():
-    patch = match.build_merge_patch(_existing_row(), _incoming_payload(), "portal_a", is_full_merge=True)
+    patch = match.build_merge_patch(_existing_row(), _incoming_payload(), "portal_a", mode="full")
     assert patch["experience"] == [{"title": "New Job"}]
     assert patch["education"] == [{"school_name": "New School"}]
 
 
 def test_m1_touches_work_auth_countries_primary_source_has_full_profile_completeness():
     existing = _existing_row(primary_source="talent_pool")  # authority 0.85
-    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", is_full_merge=True)  # authority 0.90
+    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", mode="full")  # authority 0.90
     assert patch["work_auth_countries"] == ["India", "USA"]
     assert patch["primary_source"] == "portal_a"  # strictly greater authority -> flips
     assert patch["has_full_profile"] is True
@@ -179,16 +179,16 @@ def test_m1_touches_work_auth_countries_primary_source_has_full_profile_complete
 
 def test_m1_primary_source_does_not_flip_on_authority_tie():
     existing = _existing_row(primary_source="portal_a")  # same authority as incoming
-    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", is_full_merge=True)
+    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", mode="full")
     assert patch["primary_source"] == "portal_a"  # unchanged either way here, but exercise the >= entry vs > flip distinction
     existing2 = _existing_row(primary_source="apollo")  # authority 0.95 > portal_a's 0.90
-    patch2 = match.build_merge_patch(existing2, _incoming_payload(), "portal_a", is_full_merge=True)
+    patch2 = match.build_merge_patch(existing2, _incoming_payload(), "portal_a", mode="full")
     assert patch2["primary_source"] == "apollo"  # incoming is NOT strictly greater -> does not flip
 
 
 def test_m2_scalar_old_wins_fill_only():
     existing = _existing_row(full_name="Old Name", title=None)
-    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", is_full_merge=False)
+    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", mode="fill")
     assert patch["full_name"] == "Old Name"   # old present -> old wins
     assert patch["title"] == "New Title"      # old missing -> fills from incoming
 
@@ -204,7 +204,7 @@ def test_m2_does_not_touch_rich_fields_at_all_even_when_existing_is_empty():
     existing = _existing_row(experience=[], education=[])
     existing["current_ctc_lacs"] = None
     existing["resume_url"] = None
-    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", is_full_merge=False)
+    patch = match.build_merge_patch(existing, _incoming_payload(), "portal_a", mode="fill")
     assert "experience" not in patch
     assert "education" not in patch
     assert "current_ctc_lacs" not in patch
@@ -217,8 +217,8 @@ def test_m2_does_not_touch_rich_fields_at_all_even_when_existing_is_empty():
 
 
 def test_both_paths_touch_skills_union_contact_dedup_sources_freshness():
-    for is_full_merge in (True, False):
-        patch = match.build_merge_patch(_existing_row(), _incoming_payload(), "portal_a", is_full_merge=is_full_merge)
+    for mode in ("full", "full_older", "employment", "fill"):
+        patch = match.build_merge_patch(_existing_row(), _incoming_payload(), "portal_a", mode=mode)
         assert set(patch["skills"]) == {"Python", "SQL"}
         assert patch["contact_availability"] == {"phone": True, "work_email": False, "personal_email": True}
         assert patch["sources"] == ["talent_pool", "portal_a"]
@@ -229,5 +229,5 @@ def test_both_paths_touch_skills_union_contact_dedup_sources_freshness():
 def test_greatest_never_nulls_out_existing_when_incoming_missing():
     existing = _existing_row(data_freshness="2024-06-01T00:00:00+00:00")
     incoming = _incoming_payload(data_freshness=None)
-    patch = match.build_merge_patch(existing, incoming, "portal_a", is_full_merge=True)
+    patch = match.build_merge_patch(existing, incoming, "portal_a", mode="full")
     assert patch["data_freshness"].startswith("2024-06-01")  # preserved, not nulled

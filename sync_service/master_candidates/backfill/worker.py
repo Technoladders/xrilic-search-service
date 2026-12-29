@@ -27,6 +27,7 @@ regardless of whether a real job is running.
 
 import asyncio
 import logging
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -35,13 +36,17 @@ from typing import Any, Optional
 import httpx
 
 from ..config import SB_HEADERS, SUPABASE_REST, HTTP_TIMEOUT_SUPABASE
-from . import match
+from ..log_safety import safe_error
+from ..pipeline import failures
+from . import config, match
 from . import state
 from .config import (
-    DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY,
-    CLAIM_WATCHDOG_INTERVAL_SEC, CYCLE_ERROR_SLEEP_SEC,
-    DEFAULT_DRY_RUN_PAGES, AUTO_RESUME,
+    DEFAULT_BATCH_SIZE, DEFAULT_CONCURRENCY, DEFAULT_MAX_ROWS, DEFAULT_ROWS_PER_MINUTE,
+    CLAIM_WATCHDOG_INTERVAL_SEC, CYCLE_ERROR_SLEEP_SEC, CYCLE_ERROR_MAX_SLEEP_SEC, CYCLE_ERROR_LIMIT,
+    DEFAULT_DRY_RUN_PAGES, AUTO_RESUME, CHECKPOINT_ROWS, CHECKPOINT_SECONDS,
 )
+from .throttle import Throttle, rate_limit_delay
+from .fresh import settle
 
 logger = logging.getLogger(__name__)
 
@@ -59,7 +64,7 @@ _stop_event = asyncio.Event()
 # them by name.
 SELECT_FIELDS = (
     "id,updated_at,email,phone,about,work_summary,exp_total_months,"
-    "key_skills_array,functional_area,email_verified,phone_verified,it_skills,"
+    "key_skills_array,key_skills_from_html,functional_area,email_verified,phone_verified,it_skills,"
     "encrypted_username,sid,parent_sid,naukri_user_id,naukri_res_id,name,"
     "curr_designation,photo_url,current_location,industry,curr_organization,"
     "historical_employment,education,education_summary,certifications_array,"
@@ -81,6 +86,9 @@ class RunState:
     rows_inserted: int = 0
     rows_merged: int = 0
     errors_count: int = 0
+    # Merges that changed nothing. In shadow mode they were still written.
+    rows_unchanged: int = 0
+    extra_delay_sec: float = 0
     last_batch_at: Optional[str] = None
 
 
@@ -165,7 +173,7 @@ def _start_task() -> None:
         if exc is not None:
             logger.error(
                 f"[mc-backfill] run_backfill_loop task_id={id(t)} finished WITH EXCEPTION: "
-                f"{type(exc).__name__}: {exc}",
+                f"{safe_error(exc)}",
                 exc_info=exc,
             )
         else:
@@ -182,6 +190,26 @@ def _start_task() -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 # The real, stateful job
 # ─────────────────────────────────────────────────────────────────────────────
+async def _wait(seconds: float) -> None:
+    """Sleep, but wake at once when a pause or stop is requested."""
+    if seconds > 0:
+        try:
+            await asyncio.wait_for(_stop_event.wait(), timeout=seconds)
+        except asyncio.TimeoutError:
+            pass
+
+
+async def _settle(client: httpx.AsyncClient, written: list[tuple[dict, "match.RowResult"]]) -> None:
+    """Write again whoever was captured meanwhile, so an older copy is never the last one."""
+    if not written:
+        return
+    rows, before = [w[0] for w in written], [w[1] for w in written]
+    after = await settle(client, rows, before, SELECT_FIELDS)
+    bad = [a for b, a in zip(before, after) if b.ok and not a.ok]
+    if bad:
+        await failures.record(client, "master", [{"id": r.source_row_id, "error": r.error} for r in bad])
+
+
 async def run_backfill_loop() -> None:
     # TEMPORARY DIAGNOSTIC: unmistakable entry marker, logged before
     # anything else in this function (including the `global` binding),
@@ -192,6 +220,9 @@ async def run_backfill_loop() -> None:
     _run_state = RunState()
     _stop_event.clear()
     logger.info(f"[mc-backfill] loop starting (instance={_INSTANCE_ID})")
+    throttle = Throttle()
+    session_rows: Optional[int] = None   # rows since Start; kept in the control row when it has the column
+    cycle_errors = 0
 
     async with httpx.AsyncClient() as client:
         while True:
@@ -202,7 +233,29 @@ async def run_backfill_loop() -> None:
                     logger.info("[mc-backfill] desired_state left 'running' -- loop exiting")
                     return
 
-                page = await fetch_page(client, ctrl.cursor_updated_at, ctrl.cursor_id, ctrl.batch_size)
+                if ctrl.has_limits:
+                    session_rows = ctrl.session_rows
+                elif session_rows is None:
+                    session_rows = 0
+                if ctrl.max_rows and session_rows >= ctrl.max_rows:
+                    await state.mark_paused(client, f"row limit reached: {session_rows} rows")
+                    logger.info(f"[mc-backfill] row limit of {ctrl.max_rows} reached -- paused")
+                    return
+
+                pause_reason = throttle.database_pressure(await state.read_db_pressure(client))
+                _run_state.extra_delay_sec = throttle.extra_delay
+                if pause_reason:
+                    await state.mark_paused(client, f"paused automatically: {pause_reason}")
+                    logger.warning(f"[mc-backfill] paused automatically: {pause_reason}")
+                    return
+                if throttle.under_pressure:   # wait for the database, do not add to it
+                    await state.heartbeat(client, _INSTANCE_ID)
+                    await _wait(throttle.extra_delay)
+                    continue
+
+                page_started = time.monotonic()
+                limit = min(ctrl.batch_size, ctrl.max_rows - session_rows) if ctrl.max_rows else ctrl.batch_size
+                page = await fetch_page(client, ctrl.cursor_updated_at, ctrl.cursor_id, limit)
                 if not page:
                     await state.mark_completed(client)
                     logger.info("[mc-backfill] reached end of table -- marking completed")
@@ -212,9 +265,11 @@ async def run_backfill_loop() -> None:
                 batch_number = _run_state.batch_number
                 progress_id = await state.start_batch_progress_row(client, batch_number)
 
-                batch_attempted = batch_inserted = batch_merged = batch_errors = 0
+                batch_attempted = batch_inserted = batch_merged = batch_errors = batch_unchanged = 0
                 last_row_id: Optional[str] = None
                 stopped_mid_page = False
+                rows_seen, rows_saved, saved_at = 0, 0, time.monotonic()
+                unsettled: list[tuple[dict, match.RowResult]] = []     # written, not yet compared with newer captures
 
                 for chunk in _chunked(page, ctrl.concurrency):
                     if _stop_event.is_set():
@@ -232,23 +287,43 @@ async def run_backfill_loop() -> None:
                     batch_inserted += ok_new
                     batch_merged += ok_merged
                     batch_errors += len(failed)
+                    unchanged = sum(1 for r in results if r.outcome == "unchanged")
+                    batch_unchanged += unchanged
+                    session_rows += len(results)
 
                     if failed:
                         await state.write_error_rows(
                             client, progress_id,
                             [{"source_row_id": r.source_row_id, "error": r.error} for r in failed])
+                        try:   # the list the pipeline page shows and retries from
+                            await failures.record(client, "master", [
+                                {"id": r.source_row_id, "error": r.error,
+                                 "permanent": r.error == "missing_encrypted_username"} for r in failed])
+                        except Exception as e:   # already stored above, so nothing is lost
+                            logger.warning(f"[mc-backfill] failure list not updated: {safe_error(e)}")
 
                     last_row = chunk[-1]
                     after_ts = last_row.get("updated_at")
                     after_id = str(last_row.get("id"))
                     last_row_id = after_id
-                    await state.advance_cursor(client, after_ts, after_id, batch_number)
-                    await state.heartbeat(client, _INSTANCE_ID)
+                    # Rows after the saved position are simply done again after a
+                    # crash (that is safe), so not every row needs its own write.
+                    rows_seen += len(chunk)
+                    unsettled += zip(chunk, results)
+                    if (rows_seen - rows_saved >= CHECKPOINT_ROWS or rows_seen == len(page)
+                            or time.monotonic() - saved_at >= CHECKPOINT_SECONDS or _stop_event.is_set()):
+                        await _settle(client, unsettled)
+                        unsettled = []
+                        await state.advance_cursor(client, after_ts, after_id, batch_number,
+                                                   instance_id=_INSTANCE_ID,
+                                                   session_rows=session_rows if ctrl.has_limits else None)
+                        rows_saved, saved_at = rows_seen, time.monotonic()
 
                     _run_state.rows_attempted += len(results)
                     _run_state.rows_inserted += ok_new
                     _run_state.rows_merged += ok_merged
                     _run_state.errors_count += len(failed)
+                    _run_state.rows_unchanged += unchanged
                     _run_state.last_batch_at = datetime.now(timezone.utc).isoformat()
 
                     if _stop_event.is_set():
@@ -259,14 +334,32 @@ async def run_backfill_loop() -> None:
                     client, progress_id,
                     rows_attempted=batch_attempted, rows_inserted=batch_inserted,
                     rows_merged=batch_merged, errors_count=batch_errors,
+                    rows_skipped=batch_unchanged if config.SKIP_UNCHANGED == "on" else 0,
                     last_source_row_id=last_row_id, status="completed")
 
                 if stopped_mid_page:
+                    await _settle(client, unsettled)
                     logger.info("[mc-backfill] pause/stop requested -- loop exiting")
                     return
 
+                cycle_errors = 0
+                seconds = time.monotonic() - page_started
+                logger.info(f"[mc-backfill] page done: rows={batch_attempted} new={batch_inserted} merged={batch_merged} "
+                            f"unchanged={batch_unchanged} ({config.SKIP_UNCHANGED}) errors={batch_errors} seconds={seconds:.1f}")
+                pause_reason = throttle.after_page(
+                    seconds=seconds, rows=batch_attempted, errors=batch_errors,
+                    settings=(ctrl.batch_size, ctrl.concurrency))
+                _run_state.extra_delay_sec = throttle.extra_delay
+                if pause_reason:
+                    await state.mark_paused(client, f"paused automatically: {pause_reason}")
+                    logger.warning(f"[mc-backfill] paused automatically: {pause_reason}")
+                    return
+                await _wait(max(throttle.extra_delay,
+                                rate_limit_delay(batch_attempted, seconds, ctrl.rows_per_minute)))
+
             except Exception as e:
-                logger.exception(f"[mc-backfill] cycle error: {e}")
+                cycle_errors += 1
+                logger.exception(f"[mc-backfill] cycle error {cycle_errors}: {type(e).__name__}")
                 if progress_id is not None:
                     try:
                         await state.finish_batch_progress_row(
@@ -274,13 +367,18 @@ async def run_backfill_loop() -> None:
                             rows_merged=0, errors_count=0, last_source_row_id=None, status="failed")
                     except Exception:
                         logger.warning("[mc-backfill] failed to finalize crashed batch's progress row")
+                # A short outage must not halt the job, an endless one must
+                # not be hammered: back off, then pause. If the pause cannot
+                # be saved (database still down) the loop simply tries again.
                 try:
-                    await state.record_transient_error(client, str(e))
+                    if cycle_errors >= CYCLE_ERROR_LIMIT:
+                        await state.mark_paused(
+                            client, f"paused automatically: {cycle_errors} errors in a row, last {safe_error(e)}")
+                        return
+                    await state.record_transient_error(client, safe_error(e))
                 except Exception:
                     logger.warning("[mc-backfill] failed to record transient error note")
-                # Never flips desired_state away from "running" -- a
-                # transient error must not halt an otherwise-running job.
-                await asyncio.sleep(CYCLE_ERROR_SLEEP_SEC)
+                await asyncio.sleep(min(CYCLE_ERROR_SLEEP_SEC * 2 ** (cycle_errors - 1), CYCLE_ERROR_MAX_SLEEP_SEC))
                 continue
 
 
@@ -295,12 +393,15 @@ async def claim_watchdog() -> None:
     then required. AUTO_RESUME=true (the default) is what makes a running
     backfill survive a container restart and keep going until it actually
     finishes or a superadmin explicitly pauses/stops it."""
+    if not config.ENABLED:
+        logger.warning("[mc-backfill] DISABLED via MC_BACKFILL_ENABLED=false")
+        return
     logger.info(f"[mc-backfill] claim watchdog starting (instance={_INSTANCE_ID}, auto_resume={AUTO_RESUME})")
     async with httpx.AsyncClient() as client:
         try:
             await state.ensure_control_row(client)
         except Exception as e:
-            logger.warning(f"[mc-backfill] ensure_control_row failed: {e}")
+            logger.warning(f"[mc-backfill] ensure_control_row failed: {type(e).__name__}")
         while True:
             try:
                 if AUTO_RESUME and not is_running():
@@ -320,7 +421,7 @@ async def claim_watchdog() -> None:
                         # tick -- do nothing and retry next tick, this is a
                         # loop, not a one-time attempt.
             except Exception as e:
-                logger.exception(f"[mc-backfill] claim watchdog tick failed: {e}")
+                logger.exception(f"[mc-backfill] claim watchdog tick failed: {type(e).__name__}")
             await asyncio.sleep(CLAIM_WATCHDOG_INTERVAL_SEC)
 
 
@@ -342,13 +443,25 @@ def cancel_all() -> None:
 # Public entry points for api.py
 # ─────────────────────────────────────────────────────────────────────────────
 async def start(client: httpx.AsyncClient, batch_size: Optional[int] = None,
-                 concurrency: Optional[int] = None) -> dict[str, Any]:
+                 concurrency: Optional[int] = None, max_rows: Optional[int] = None,
+                 rows_per_minute: Optional[int] = None) -> dict[str, Any]:
+    """Every start, also after a pause, grants a new allowance of max_rows."""
+    if not config.ENABLED:
+        return {"ok": False, "disabled": True}
     if is_running():
         return {"ok": False, "already_running": True}
     ctrl = await state.read_control(client)
     resuming = bool(ctrl and ctrl.desired_state == "paused")
+    if ctrl and ctrl.has_limits:
+        limits = {"session_rows": 0,
+                  "max_rows": DEFAULT_MAX_ROWS if max_rows is None else max_rows,
+                  "rows_per_minute": DEFAULT_ROWS_PER_MINUTE if rows_per_minute is None else rows_per_minute}
+    elif max_rows is not None or rows_per_minute is not None:
+        return {"ok": False, "limits_unavailable": True}   # never ignore a limit someone asked for
+    else:
+        limits = None
     await state.mark_running(client, batch_size=batch_size, concurrency=concurrency,
-                              fresh_session=not resuming)
+                              fresh_session=not resuming, limits=limits)
     claimed = await state.try_claim(client, _INSTANCE_ID)
     # TEMPORARY DIAGNOSTIC LOGGING
     logger.warning(f"[mc-backfill] worker.start(): try_claim returned {claimed}")
@@ -387,12 +500,19 @@ async def get_status(client: httpx.AsyncClient) -> dict[str, Any]:
         "concurrency": ctrl.concurrency if ctrl else DEFAULT_CONCURRENCY,
         "worker_instance_id": ctrl.worker_instance_id if ctrl else None,
         "worker_heartbeat_at": ctrl.worker_heartbeat_at if ctrl else None,
+        "max_rows": ctrl.max_rows if ctrl else DEFAULT_MAX_ROWS,
+        "rows_per_minute": ctrl.rows_per_minute if ctrl else DEFAULT_ROWS_PER_MINUTE,
+        "session_rows": ctrl.session_rows if ctrl else 0,
+        "enabled": config.ENABLED,
+        "skip_unchanged": config.SKIP_UNCHANGED,
         "current_run": {
             "batch_number": _run_state.batch_number,
             "rows_attempted": _run_state.rows_attempted,
             "rows_inserted": _run_state.rows_inserted,
             "rows_merged": _run_state.rows_merged,
             "errors_count": _run_state.errors_count,
+            "rows_unchanged": _run_state.rows_unchanged,
+            "extra_delay_sec": _run_state.extra_delay_sec,
             "last_batch_at": _run_state.last_batch_at,
         } if running_here else None,
     }
