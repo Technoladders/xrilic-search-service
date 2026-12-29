@@ -16,6 +16,10 @@ def _int(name: str, default: int) -> int:
     return int(os.environ.get(name, str(default)))
 
 
+# The page shows everything and changes nothing: every route that changes something refuses, and main.py starts
+# neither the index loop nor the sync and job workers, whatever the other switches say.
+READ_ONLY = _flag("MC_PIPELINE_READ_ONLY")
+
 # Continuous Naukri -> master sync of newly captured people.
 SYNC_ENABLED = _flag("MC_SYNC_ENABLED")
 SYNC_CONCURRENCY = _int("MC_SYNC_CONCURRENCY", 1)
@@ -49,3 +53,6 @@ NIGHTLY_ENABLED = _flag("MC_PIPELINE_NIGHTLY_ENABLED")
 NIGHTLY_HOUR = _int("MC_PIPELINE_NIGHTLY_HOUR", 3)
 INVENTORY_PAGES = _int("MC_INVENTORY_PAGES", 4000)          # 32 MB of table per request
 INVENTORY_PAUSE_SEC = _int("MC_INVENTORY_PAUSE_SEC", 2)
+
+# "true" once CP12 (indexes for the rare completeness classes) is applied: their lists then work without a date.
+CLASS_INDEXES = _flag("MC_CLASS_INDEXES")

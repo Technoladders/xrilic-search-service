@@ -14,7 +14,7 @@ COMPLETENESS = {
     "full": "Full profile collected",
     "empty": "Full profile opened, but it held no details",
     "full_unverified": "Marked full, capture type unavailable",
-    "partial": "Some profile details, full profile not collected",
+    "partial": "Search result with contact data, full profile not collected",
     "search_only": "Full profile not collected",
     "unknown": "Historical capture type unavailable",
 }

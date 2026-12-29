@@ -34,7 +34,7 @@ services:
       
       # Master Candidates
       MC_INGEST_ENABLED:     "false"
-      MC_INDEX_ENABLED:      "true"
+      MC_INDEX_ENABLED:      "false"   # release step 1; the loop has not run since 2026-11-10
       MC_POLL_INTERVAL_SEC:  "60"
       MC_BATCH_SIZE:         "500"
       MC_COLLECTION_NAME:    "master_candidates_v1"
@@ -49,12 +49,16 @@ services:
 
       # Switches. Each is a hard off-switch for one kind of work; day to day,
       # use the control rows in the database instead (no deploy needed).
-      MC_BACKFILL_ENABLED:          "true"    # backfill can be started at all
+      MC_BACKFILL_ENABLED:          "false"   # the old Backfill button; replaced by the switches below
       MC_BACKFILL_MAX_ROWS_PER_RUN: "1000"    # one Start stops itself here; 0 = no limit
       MC_BACKFILL_MAX_CONCURRENCY:  "2"       # also caps the 20 still stored in the database
       MC_BACKFILL_MAX_BATCH_SIZE:   "100"     # also caps the 500 still stored in the database
       MC_INDEX_CATCHUP_ENABLED:     "false"   # a backlog older than 24 h waits for approval
       MC_SKIP_UNCHANGED:            "shadow"  # off | shadow (count only) | on
+
+      # Release step 1: the Candidate Pipeline page shows everything and changes nothing.
+      # "false" only together with the switches below, in release step 2.
+      MC_PIPELINE_READ_ONLY:        "true"
 
       # Candidate Pipeline page. Each also needs its switch on that page.
       MC_JOBS_ENABLED:              "false"   # admin jobs
@@ -67,7 +71,7 @@ services:
       MC_PIPELINE_NIGHTLY_ENABLED:  "false"   # nightly count and clean-up
       MC_PIPELINE_NIGHTLY_HOUR:     "5"       # India time; 03:00 to 04:35 is taken by two heavy database jobs
       MC_REINDEX_ENABLED:           "false"   # rewriting the whole search index; test runs work without it
-      MC_TS_MEMORY_LIMIT_MB:        "8192"    # keep equal to the typesense memory limit below
+      MC_TS_MEMORY_LIMIT_MB:        "6144"    # what typesense really has; 8192 after "docker update" (file 16)
 
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health')"]

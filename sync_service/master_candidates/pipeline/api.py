@@ -41,7 +41,7 @@ _admins: dict[str, tuple[float, str]] = {}
 
 async def viewer(authorization: str | None = Header(None)) -> str:
     """For reading: a positive role check is remembered for a minute.
-    Everything that changes something uses require_global_superadmin itself."""
+    Everything that changes something uses changer."""
     key = hashlib.sha256((authorization or "").encode()).hexdigest()
     hit = _admins.get(key)
     if hit and hit[0] > time.monotonic():
@@ -50,6 +50,13 @@ async def viewer(authorization: str | None = Header(None)) -> str:
     if len(_admins) > 200:
         _admins.clear()
     _admins[key] = (time.monotonic() + 60, user)
+    return user
+
+
+async def changer(user: str = Depends(require_global_superadmin)) -> str:
+    """For everything that changes something: a fresh role check, and never in read-only mode."""
+    if config.READ_ONLY:
+        raise HTTPException(409, "This page is read-only for now (MC_PIPELINE_READ_ONLY). Nothing was changed.")
     return user
 
 
@@ -183,7 +190,7 @@ HOUR = re.compile(r"([01]\d|2[0-3]):[0-5]\d")
 
 
 @router.post("/history-limits")
-async def history_limits(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+async def history_limits(request: Request, user: str = Depends(changer)) -> dict:
     """How many people from before tracking are done a day and a minute, and between which hours."""
     b = await body_of(request)
     day, minute, start, end = b.get("a_day"), b.get("a_minute"), b.get("from") or None, b.get("to") or None
@@ -209,6 +216,7 @@ async def overview(day: str | None = None, _: str = Depends(viewer)) -> dict:
 
     async def load() -> dict:
         o = await call("pipeline_overview", {"p_day": day})
+        o["read_only"] = config.READ_ONLY
         o["workers"] = {
             "index": {"enabled": indexer.loop_age_sec() is not None, "age_sec": indexer.loop_age_sec(),
                       "catchup_waiting_since": indexer.catchup_held_since()},
@@ -233,6 +241,7 @@ async def profiles(request: Request, _: str = Depends(viewer)) -> dict:
     after = b.get("after")
     if after is not None and not (isinstance(after, dict) and UUID.match(str(after.get("id")))):
         raise HTTPException(422, "bad position")
+    refuse_rare(f)
     rows = await call("pipeline_list", {"f": f, "p_sort": b.get("sort") or "updated", "p_desc": b.get("desc", True) is not False,
                                         "p_after": after, "p_limit": limit + 1})
     more, rows = len(rows) > limit, rows[:limit]
@@ -247,10 +256,34 @@ def exact_up_to(f: dict) -> int:
     return 50000 if f.get("from") else 10000
 
 
+# Undated filters answered from a small table (queue, failures, jobs) can be counted far. All others read people one by one:
+# measured on production, the first 1,000 take up to 4 s, and "over 1,000" says as much as "over 10,000".
+SMALL = {"failed", "retry", "enrich_failed", "job", "processing", "last_job", "operator", "q"}
+
+
+def quick_count(f: dict) -> tuple[int, int]:
+    """How far to count for the screen, and for how many seconds to keep the answer."""
+    if f.get("from"):
+        return 50000, 15
+    small = SMALL & set(f) or f.get("master") in ("pending", "outdated", "failed", "backlog") or f.get("index") in ("failed", "missing", "stale")
+    return (10000, 15) if small else (1000, 300)
+
+
+# Classes with so few people that looking for them without a date reads the whole table (6 GB in production).
+RARE = {"search_only"} | (set() if config.CLASS_INDEXES else {"empty", "full_unverified", "unknown"})
+
+
+def refuse_rare(f: dict) -> None:
+    if f.get("completeness") and set(f["completeness"]) <= RARE and not set(f) - {"completeness", "source", "method", "needs_source"}:
+        raise HTTPException(422, "Very few people are in this group, so finding them would read the whole table. Choose capture dates as well.")
+
+
 @router.post("/count")
 async def count(request: Request, _: str = Depends(viewer)) -> dict:
     f = clean_filters((await body_of(request)).get("filters") or {})
-    return await cached(f"count:{sorted(f.items(), key=lambda x: x[0])}", 15, lambda: call("pipeline_count", {"f": f, "p_cap": exact_up_to(f)}))
+    refuse_rare(f)
+    cap, seconds = quick_count(f)
+    return await cached(f"count:{sorted(f.items(), key=lambda x: x[0])}", seconds, lambda: call("pipeline_count", {"f": f, "p_cap": cap}))
 
 
 @router.post("/trace")
@@ -285,7 +318,7 @@ async def trace(request: Request, _: str = Depends(viewer)) -> dict:
 @router.get("/history")
 async def history(start: str, end: str, _: str = Depends(viewer)) -> Any:
     clean_filters({"from": start, "to": end})
-    return await cached(f"history:{start}:{end}", 600 if end < date.today().isoformat() else 60,
+    return await cached(f"history:{start}:{end}", 600,          # 30 days took 5 to 7 s on production
                         lambda: call("pipeline_history", {"p_from": start, "p_to": end}))
 
 
@@ -429,7 +462,7 @@ async def _reindex_target(b: dict, action: str, dry: bool) -> dict:
 
 
 @router.post("/jobs", status_code=201)
-async def job_create(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+async def job_create(request: Request, user: str = Depends(changer)) -> dict:
     b = await body_of(request)
     action, dry = b.get("action"), b.get("dry_run") is not False     # a missing field can only ever start a dry run
     if action not in ACTIONS:
@@ -461,7 +494,7 @@ async def job_create(request: Request, user: str = Depends(require_global_supera
 
 
 @router.post("/jobs/{job_id}/{command}")
-async def job_command(job_id: str, command: str, user: str = Depends(require_global_superadmin)) -> dict:
+async def job_command(job_id: str, command: str, user: str = Depends(changer)) -> dict:
     if command not in ("pause", "resume", "cancel") or not UUID.match(job_id):
         raise HTTPException(422, "unknown command")
     r = await call("pipeline_job_command", {"p_job": job_id, "p_command": command, "p_actor": user, "p_actor_name": await _name(user)})
@@ -474,7 +507,7 @@ async def job_command(job_id: str, command: str, user: str = Depends(require_glo
 
 
 @router.post("/search-copies/remove")
-async def remove_copy(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+async def remove_copy(request: Request, user: str = Depends(changer)) -> dict:
     b = await body_of(request)
     if b.get("which") not in ("new", "previous") or b.get("confirm") != "REMOVE":
         raise HTTPException(422, "Type REMOVE to confirm.")
@@ -496,7 +529,7 @@ async def remove_copy(request: Request, user: str = Depends(require_global_super
 
 
 @router.post("/retry")
-async def retry(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+async def retry(request: Request, user: str = Depends(changer)) -> dict:
     """Make failed work due again, with a fresh set of attempts. The live workers pick it up."""
     b = await body_of(request)
     stage, refs = b.get("stage"), b.get("refs")
@@ -514,7 +547,7 @@ async def retry(request: Request, user: str = Depends(require_global_superadmin)
 
 
 @router.post("/switch")
-async def switch(request: Request, user: str = Depends(require_global_superadmin)) -> dict:
+async def switch(request: Request, user: str = Depends(changer)) -> dict:
     b = await body_of(request)
     if b.get("process") not in ("index", "index_catchup", "sync", "sync_history", "jobs") or not isinstance(b.get("on"), bool):
         raise HTTPException(422, "unknown switch")

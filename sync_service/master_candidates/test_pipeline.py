@@ -104,7 +104,10 @@ def test_everything_that_changes_data_checks_the_role_uncached():
     for r in api.router.routes:
         deps = {d.call for d in r.dependant.dependencies}
         writes = r.endpoint.__name__ in ("job_create", "job_command", "retry", "switch", "history_limits", "remove_copy")
-        assert (api.require_global_superadmin if writes else api.viewer) in deps, r.path
+        assert (api.changer if writes else api.viewer) in deps, r.path
+        if writes:          # changer itself asks for the role, uncached
+            changer = next(d for d in r.dependant.dependencies if d.call is api.changer)
+            assert api.require_global_superadmin in {d.call for d in changer.dependencies}, r.path
 
 
 def test_a_too_broad_selection_costs_the_database_only_once(monkeypatch):
@@ -126,3 +129,27 @@ def test_a_too_broad_selection_costs_the_database_only_once(monkeypatch):
     assert "Find people missing in master" in ask({"master": "missing"}) and "Find people" in ask({"master": "missing"})
     assert len(asked) == 1
     assert "date range" in ask({"master": "synced"}) and len(asked) == 2      # another selection is asked on its own
+
+
+def test_read_only_mode_refuses_every_change_and_allows_reading(monkeypatch):
+    """Every route that changes something depends on changer, so a new one without it fails here."""
+    reading = {"/profiles", "/count", "/trace", "/jobs/preview"}
+    for r in api.router.routes:
+        path, deps = r.path.removeprefix("/mc/admin/pipeline"), [d.call for d in r.dependant.dependencies]
+        assert deps == ([api.viewer] if "GET" in r.methods or path in reading else [api.changer]), path
+    monkeypatch.setattr(config, "READ_ONLY", True)
+    with pytest.raises(HTTPException) as e:
+        asyncio.run(api.changer("someone"))
+    assert e.value.status_code == 409
+    monkeypatch.setattr(config, "READ_ONLY", False)
+    assert asyncio.run(api.changer("someone")) == "someone"
+
+
+def test_rare_groups_need_a_date_and_wide_counts_stay_short():
+    for f in ({"completeness": ["search_only"]}, {"completeness": ["empty", "unknown"], "source": "apollo"}):
+        with pytest.raises(HTTPException):
+            api.refuse_rare(f)
+    for f in ({}, {"completeness": ["search_only"], "from": "2026-12-28"}, {"completeness": ["search_only", "partial"]}, {"completeness": ["empty"], "master": "pending"}):
+        api.refuse_rare(f)
+    assert api.quick_count({}) == api.quick_count({"completeness": ["full"]}) == api.quick_count({"login_needed": True}) == (1000, 300)
+    assert api.quick_count({"master": "pending"}) == (10000, 15) and api.quick_count({"from": "2026-12-28"}) == (50000, 15)

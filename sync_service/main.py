@@ -125,13 +125,13 @@ async def lifespan(app: FastAPI):
 
     mc_ingest_task = None
 
-    if mc_config.INDEX_ENABLED:
+    if mc_config.INDEX_ENABLED and not mc_pipeline_config.READ_ONLY:
         mc_index_task = asyncio.create_task(
             mc_indexer.run_index_loop()
         )
         logger.info("[mc] index loop started")
     else:
-        logger.info("[mc] index loop DISABLED via MC_INDEX_ENABLED=false")
+        logger.info("[mc] index loop DISABLED (MC_INDEX_ENABLED=false or MC_PIPELINE_READ_ONLY=true)")
         
     if mc_config.INGEST_ENABLED:
         mc_ingest_task = asyncio.create_task(
@@ -155,9 +155,9 @@ async def lifespan(app: FastAPI):
 
     # Candidate pipeline: off unless the environment AND the control row say so.
     mc_pipeline_tasks = []
-    if mc_pipeline_config.SYNC_ENABLED:
+    if mc_pipeline_config.SYNC_ENABLED and not mc_pipeline_config.READ_ONLY:
         mc_pipeline_tasks.append(asyncio.create_task(mc_pipeline_sync.run_sync_loop()))
-    if mc_pipeline_config.JOBS_ENABLED:
+    if mc_pipeline_config.JOBS_ENABLED and not mc_pipeline_config.READ_ONLY:
         mc_pipeline_tasks.append(asyncio.create_task(mc_pipeline_jobs.run_jobs_loop()))
 
     # ------------------------------------------------------------------

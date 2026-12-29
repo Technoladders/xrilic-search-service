@@ -53,6 +53,9 @@ def test_nothing_historical_starts_by_itself_after_a_deploy():
     settings = dict(line.split("#")[0].strip().split(":", 1) for line in compose.splitlines()
                     if line.strip().startswith("MC_") and ":" in line)
     settings = {k: v.strip().strip('"') for k, v in settings.items()}
+    # Release step 1: the page is read-only and no worker starts. Step 2 changes these two lines together with the compose file.
+    assert settings["MC_PIPELINE_READ_ONLY"] == "true"
+    assert settings["MC_INDEX_ENABLED"] == settings["MC_BACKFILL_ENABLED"] == settings["MC_HISTORY_ENABLED"] == settings["MC_REINDEX_ENABLED"] == "false"
     assert settings["MC_INDEX_CATCHUP_ENABLED"] == "false"
     assert settings["MC_SYNC_ENABLED"] == settings["MC_JOBS_ENABLED"] == settings["MC_PIPELINE_NIGHTLY_ENABLED"] == "false"
     assert settings["MC_SKIP_UNCHANGED"] == "shadow"
