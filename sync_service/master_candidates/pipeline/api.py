@@ -258,7 +258,7 @@ def exact_up_to(f: dict) -> int:
 
 # Undated filters answered from a small table (queue, failures, jobs) can be counted far. All others read people one by one:
 # measured on production, the first 1,000 take up to 4 s, and "over 1,000" says as much as "over 10,000".
-SMALL = {"failed", "retry", "enrich_failed", "job", "processing", "last_job", "operator", "q"}
+SMALL = {"failed", "retry", "job", "processing", "last_job", "operator", "q"}
 
 
 def quick_count(f: dict) -> tuple[int, int]:

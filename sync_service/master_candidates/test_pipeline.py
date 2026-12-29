@@ -151,5 +151,5 @@ def test_rare_groups_need_a_date_and_wide_counts_stay_short():
             api.refuse_rare(f)
     for f in ({}, {"completeness": ["search_only"], "from": "2026-12-28"}, {"completeness": ["search_only", "partial"]}, {"completeness": ["empty"], "master": "pending"}):
         api.refuse_rare(f)
-    assert api.quick_count({}) == api.quick_count({"completeness": ["full"]}) == api.quick_count({"login_needed": True}) == (1000, 300)
+    assert api.quick_count({}) == api.quick_count({"completeness": ["full"]}) == api.quick_count({"login_needed": True}) == api.quick_count({"enrich_failed": True}) == (1000, 300)
     assert api.quick_count({"master": "pending"}) == (10000, 15) and api.quick_count({"from": "2026-12-28"}) == (50000, 15)
