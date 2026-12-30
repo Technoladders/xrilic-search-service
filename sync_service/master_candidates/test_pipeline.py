@@ -133,7 +133,7 @@ def test_a_too_broad_selection_costs_the_database_only_once(monkeypatch):
 
 def test_read_only_mode_refuses_every_change_and_allows_reading(monkeypatch):
     """Every route that changes something depends on changer, so a new one without it fails here."""
-    reading = {"/profiles", "/count", "/trace", "/jobs/preview"}
+    reading = {"/profiles", "/count", "/trace", "/jobs/preview", "/resume-link"}
     for r in api.router.routes:
         path, deps = r.path.removeprefix("/mc/admin/pipeline"), [d.call for d in r.dependant.dependencies]
         assert deps == ([api.viewer] if "GET" in r.methods or path in reading else [api.changer]), path
@@ -153,3 +153,51 @@ def test_rare_groups_need_a_date_and_wide_counts_stay_short():
         api.refuse_rare(f)
     assert api.quick_count({}) == api.quick_count({"completeness": ["full"]}) == api.quick_count({"login_needed": True}) == api.quick_count({"enrich_failed": True}) == (1000, 300)
     assert api.quick_count({"master": "pending"}) == (10000, 15) and api.quick_count({"from": "2026-12-28"}) == (50000, 15)
+
+
+class Asking:
+    """A request with this JSON body."""
+    def __init__(self, body): self.body = body
+    async def json(self): return self.body
+
+
+def test_resume_link_is_short_lived_and_hides_the_path(monkeypatch):
+    import httpx
+    asked, person = [], "8b843020-4501-43fe-9c4b-e595f691447b"
+    stored = {"bucket": "naukri-resumes", "path": f"{person}/ab.pdf", "file_name": 'CV "x"/y.pdf', "mime": "application/pdf"}
+
+    async def rpc(client, name, args): return stored
+
+    async def post(self, url, **k):
+        asked.append((url, k["json"]))
+        return httpx.Response(200, json={"signedURL": "/object/sign/x?token=t"}, request=httpx.Request("POST", url))
+    monkeypatch.setattr(api, "rpc", rpc)
+    monkeypatch.setattr(httpx.AsyncClient, "post", post)
+    r = asyncio.run(api.resume_link(Asking({"id": person, "download": True}), "me"))
+    assert asked[0][1] == {"expiresIn": 120} and asked[0][0].endswith(f"/object/sign/naukri-resumes/{person}/ab.pdf")
+    assert r["url"].endswith("/storage/v1/object/sign/x?token=t&download=CV%20_x__y.pdf") and set(r) == {"url", "expires_in", "mime"}
+    stored = None
+    for body, code in (({"id": person}, 404), ({"id": "../x"}, 422)):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(api.resume_link(Asking(body), "me"))
+        assert e.value.status_code == code
+
+
+def test_without_the_resume_migration_the_page_still_works(monkeypatch):
+    import httpx
+
+    async def rpc(client, name, args):
+        r = httpx.Response(404, json={"code": "PGRST202"}, request=httpx.Request("POST", "http://db/rpc"))
+        raise httpx.HTTPStatusError("missing", request=r.request, response=r)
+    monkeypatch.setattr(api, "rpc", rpc)
+    api.clear_cache()
+    assert asyncio.run(api.resumes(None, "me")) == {"installed": False}
+
+
+def test_resume_filters_are_checked():
+    ok = {"resume": "missing", "completeness": ["full"]}
+    assert api.clean_filters(ok) == ok
+    for bad in ({"resume_event": "saved"}, {"resume_event": "saved", "resume_from": "yesterday"}):
+        with pytest.raises(HTTPException):
+            api.clean_filters(bad)
+    assert api.quick_count({"resume_event": "saved", "resume_from": "2026-12-30"}) == (50000, 15) and api.quick_count({"resume": "pdf"}) == (1000, 300)

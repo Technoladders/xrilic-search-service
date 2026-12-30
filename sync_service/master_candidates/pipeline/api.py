@@ -16,12 +16,14 @@ import re
 import time
 from datetime import date
 from typing import Any, Awaitable, Callable
+from urllib.parse import quote
 
 import httpx
 from fastapi import APIRouter, Depends, Header, HTTPException, Request
 
 from .. import indexer
 from ..backfill.api import require_global_superadmin
+from ..config import HTTP_TIMEOUT_SUPABASE, SB_HEADERS, SUPABASE_URL
 from ..log_safety import safe_error
 from . import config, documents, explain, jobs, reindex, sync
 from .db import insert, rpc, select
@@ -30,7 +32,8 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/mc/admin/pipeline", tags=["candidate_pipeline"])
 
 FILTER_KEYS = {"from", "to", "activity", "completeness", "master", "index", "failed", "retry", "needs_source", "login_needed",
-               "enrich_failed", "method", "source", "job", "job_outcome", "operator", "q", "processing", "last_job", "checked"}
+               "enrich_failed", "method", "source", "job", "job_outcome", "operator", "q", "processing", "last_job", "checked",
+               "resume", "resume_event", "resume_from", "resume_to"}
 UUID = re.compile(r"^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$", re.I)
 ACTIONS = ("sync", "index", "verify", "find_unsynced", "inventory", "reindex", "switch_index")
 
@@ -135,7 +138,7 @@ def clean_filters(raw: Any) -> dict[str, Any]:
     if unknown:
         raise HTTPException(422, f"unknown filter: {sorted(unknown)[0]}")
     f = {k: v for k, v in raw.items() if v not in (None, "", [], False)}
-    for k in ("from", "to"):
+    for k in ("from", "to", "resume_from", "resume_to"):
         if k in f:
             try:
                 date.fromisoformat(f[k])
@@ -145,6 +148,8 @@ def clean_filters(raw: Any) -> dict[str, Any]:
         if k in f and not UUID.match(str(f[k])):
             raise HTTPException(422, f"{k} must be an id")
     if "activity" in f and f["activity"] != "new" and "from" not in f:
+        raise HTTPException(422, "Choose a date range for this filter.")
+    if "resume_event" in f and "resume_from" not in f:
         raise HTTPException(422, "Choose a date range for this filter.")
     return f
 
@@ -263,9 +268,9 @@ SMALL = {"failed", "retry", "job", "processing", "last_job", "operator", "q"}
 
 def quick_count(f: dict) -> tuple[int, int]:
     """How far to count for the screen, and for how many seconds to keep the answer."""
-    if f.get("from"):
+    if f.get("from") or f.get("resume_from"):
         return 50000, 15
-    small = SMALL & set(f) or f.get("master") in ("pending", "outdated", "failed", "backlog") or f.get("index") in ("failed", "missing", "stale")
+    small = f.get("resume") in ("html", "login", "processing") or SMALL & set(f) or f.get("master") in ("pending", "outdated", "failed", "backlog") or f.get("index") in ("failed", "missing", "stale")
     return (10000, 15) if small else (1000, 300)
 
 
@@ -309,10 +314,60 @@ async def trace(request: Request, _: str = Depends(viewer)) -> dict:
         if reachable and t.get("master_id"):
             t["person"]["document"] = documents.state(doc, t["person"]["master_updated_at"])
         t["person"]["status"] = explain.describe(t["person"])
+        t["resume"] = await optional("pipeline_resume_detail", {"p_id": t["person"]["id"]})
     return {**t, "document": doc, "search_reachable": reachable, "comparison": explain.compare(t["source"], t["master"], doc),
             "timeline": explain.timeline(t, doc),
             "failures": [{**f, "explained": explain.failure(f["stage"], f["category"], attempts=f["attempts"], next_retry_at=f["next_retry_at"],
                                                             status=f["status"])} for f in t["failures"]]}
+
+
+async def optional(name: str, args: dict | None = None) -> Any:
+    """For parts of the page whose migration may come later than this service: None instead of an error."""
+    try:
+        return await call(name, args)
+    except HTTPException as e:
+        if e.status_code != 503:
+            raise
+        return None
+
+
+# ── Resumes (migration CP15) ───────────────────────────────────────────────
+LINK_SECONDS = 120
+
+
+@router.get("/resumes")
+async def resumes(day: str | None = None, _: str = Depends(viewer)) -> dict:
+    if day:
+        clean_filters({"from": day})
+    o = await cached(f"resumes:{day}", 15, lambda: optional("pipeline_resume_overview", {"p_day": day}))
+    return {"installed": o is not None, **(o or {})}
+
+
+@router.post("/resume-link")
+async def resume_link(request: Request, user: str = Depends(viewer)) -> dict:
+    """An address of the stored file that works for two minutes. The storage path itself never reaches the browser."""
+    b = await body_of(request)
+    person = str(b.get("id") or "")
+    if not UUID.match(person):
+        raise HTTPException(422, "this is not a valid id")
+    f = await call("pipeline_resume_file", {"p_id": person})
+    if not f or not f.get("path"):
+        raise HTTPException(404, "No resume is stored for this person.")
+    async with httpx.AsyncClient() as client:
+        try:
+            r = await client.post(f"{SUPABASE_URL}/storage/v1/object/sign/{f['bucket']}/{quote(f['path'])}", headers=SB_HEADERS,
+                                  json={"expiresIn": LINK_SECONDS}, timeout=HTTP_TIMEOUT_SUPABASE)
+        except httpx.HTTPError as e:
+            logger.error(f"[mc-pipeline] resume link: {safe_error(e)}")
+            raise HTTPException(502, "The file storage could not be reached. Try again shortly.")
+    signed = r.json().get("signedURL") if r.status_code == 200 else None
+    if not signed:
+        logger.warning(f"[mc-pipeline] resume link for {person}: storage answered {r.status_code}")
+        raise HTTPException(404, "The stored file could not be found.")
+    logger.info(f"[mc-pipeline] resume of {person} opened by {user}")
+    name = re.sub(r"[^\w .()-]", "_", f.get("file_name") or f"resume.{f['path'].rsplit('.', 1)[-1]}")
+    download = f"&download={quote(name)}" if b.get("download") else ""
+    return {"url": f"{SUPABASE_URL}/storage/v1{signed}{download}", "expires_in": LINK_SECONDS, "mime": f.get("mime")}
 
 
 @router.get("/history")
