@@ -192,6 +192,12 @@ def test_without_the_resume_migration_the_page_still_works(monkeypatch):
     monkeypatch.setattr(api, "rpc", rpc)
     api.clear_cache()
     assert asyncio.run(api.resumes(None, "me")) == {"installed": False}
+    # A filter the database would ignore must never mean "everybody".
+    for ask in (api.profiles(Asking({"filters": {"resume": "failed"}}), "me"), api.count(Asking({"filters": {"resume": "failed"}}), "me"),
+                api.job_preview(Asking({"action": "sync", "filters": {"resume": "failed"}}), "me")):
+        with pytest.raises(HTTPException) as e:
+            asyncio.run(ask)
+        assert e.value.status_code == 503 and "Resume filters" in e.value.detail
 
 
 def test_resume_filters_are_checked():

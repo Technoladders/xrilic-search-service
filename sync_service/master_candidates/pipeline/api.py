@@ -247,6 +247,7 @@ async def profiles(request: Request, _: str = Depends(viewer)) -> dict:
     if after is not None and not (isinstance(after, dict) and UUID.match(str(after.get("id")))):
         raise HTTPException(422, "bad position")
     refuse_rare(f)
+    await resumes_ready(f)
     rows = await call("pipeline_list", {"f": f, "p_sort": b.get("sort") or "updated", "p_desc": b.get("desc", True) is not False,
                                         "p_after": after, "p_limit": limit + 1})
     more, rows = len(rows) > limit, rows[:limit]
@@ -287,6 +288,7 @@ def refuse_rare(f: dict) -> None:
 async def count(request: Request, _: str = Depends(viewer)) -> dict:
     f = clean_filters((await body_of(request)).get("filters") or {})
     refuse_rare(f)
+    await resumes_ready(f)
     cap, seconds = quick_count(f)
     return await cached(f"count:{sorted(f.items(), key=lambda x: x[0])}", seconds, lambda: call("pipeline_count", {"f": f, "p_cap": cap}))
 
@@ -333,6 +335,12 @@ async def optional(name: str, args: dict | None = None) -> Any:
 
 # ── Resumes (migration CP15) ───────────────────────────────────────────────
 LINK_SECONDS = 120
+
+
+async def resumes_ready(f: dict) -> None:
+    """Before CP15 the database does not know the resume filters and would list, or hand to a job, everybody."""
+    if any(k.startswith("resume") for k in f) and await cached("resumes:None", 15, lambda: optional("pipeline_resume_overview", {"p_day": None})) is None:
+        raise HTTPException(503, "Resume filters need the resume tracking, which is not installed in the database yet.")
 
 
 @router.get("/resumes")
@@ -436,13 +444,15 @@ async def audit(_: str = Depends(viewer)) -> list[dict]:
 
 
 # ── Changing something ─────────────────────────────────────────────────────
-def _target(b: dict) -> dict:
+async def _target(b: dict) -> dict:
     ids = b.get("ids")
     if ids is not None:
         if not isinstance(ids, list) or not ids or len(ids) > config.JOB_MAX_ROWS or not all(UUID.match(str(i)) for i in ids):
             raise HTTPException(422, f"select between 1 and {config.JOB_MAX_ROWS} candidates")
         return {"ids": list(dict.fromkeys(ids))}
-    return {"filters": clean_filters(b.get("filters") or {})}
+    f = clean_filters(b.get("filters") or {})
+    await resumes_ready(f)
+    return {"filters": f}
 
 
 @router.post("/jobs/preview")
@@ -462,7 +472,7 @@ async def job_preview(request: Request, _: str = Depends(viewer)) -> dict:
         # two for reading and saving a step, one for the load check
         return {**p, "total": p["people"], "exact": False, "will_process": will, "settings": s, "minutes": round(will / s["rows_per_minute"], 2),
                 "requests": -(-will // s["batch_size"]) * 3, "excluded": []}
-    action, target, s = b.get("action"), _target(b), jobs.clean_settings(b.get("settings") or {})
+    action, target, s = b.get("action"), await _target(b), jobs.clean_settings(b.get("settings") or {})
     if action not in jobs.ROW_ACTIONS:
         raise HTTPException(422, "nothing to preview for this action")
     if "ids" in target:
@@ -535,7 +545,7 @@ async def job_create(request: Request, user: str = Depends(changer)) -> dict:
         target = await _reindex_target(b, action, dry)
         dry = dry and action == "reindex"
     else:
-        target = _target(b)
+        target = await _target(b)
     key = str(b.get("key") or "")
     if not 8 <= len(key) <= 80:
         raise HTTPException(422, "a request key is required")
